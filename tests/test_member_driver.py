@@ -119,7 +119,7 @@ def test_streaming_and_legacy_drivers_leave_identical_graph_writes(deps, monkeyp
     assert _graph_snapshot(db, pid_legacy) == _graph_snapshot(db, pid_stream)
 
 
-def test_legacy_fallback_is_observable(deps, monkeypatch):
+def test_legacy_fallback_is_observable_and_has_a_durable_mailbox(deps, monkeypatch):
     db, d, _reports, _flags = deps
     monkeypatch.setattr(base_member, "MEMBER_LEGACY_DRIVER", True)
     pid, iid = _project(db)
@@ -138,7 +138,10 @@ def test_legacy_fallback_is_observable(deps, monkeypatch):
     assert driver[0]["driver"] == "legacy_fallback"
     assert driver[0]["reason"] == "feature_flag"
     store = AgentSessionStore(db)
-    assert store.active_session_for_task(f"member:{pid}:jade:{iid}") is None
+    session = store.active_session_for_task(f"member:{pid}:jade:{iid}")
+    assert session is not None
+    with db.connect() as conn:
+        assert conn.execute("SELECT 1 FROM member_message_sessions WHERE session_id=%s", (session["id"],)).fetchone()
 
 
 def test_adapter_without_turn_surface_falls_back_to_legacy(deps):

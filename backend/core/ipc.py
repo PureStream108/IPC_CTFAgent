@@ -5,11 +5,20 @@ from pathlib import Path
 
 from backend.blackboard import graph_store
 from backend.blackboard.ids import utcnow
+from backend.core.flag_stats import flag_was_rejected
 from backend.core.wp_writer import validate_writeup
 
 
 class FlagConflictError(ValueError):
     """A project already committed a different verified flag."""
+
+
+class FlagAlreadyRejected(FlagConflictError):
+    """The platform already rejected this exact candidate for the project.
+
+    Resubmitting it cannot change the verdict, so the caller is told instead of
+    the candidate being queued again (and spending another platform attempt).
+    """
 
 
 def lock_project_completion(connection, project_id: str) -> None:
@@ -163,6 +172,11 @@ def record_pending_flag(
 
     normalized = flag.strip()
     project = assert_flag_compatible(connection, project_id, normalized)
+    if flag_was_rejected(connection, project_id, normalized):
+        raise FlagAlreadyRejected(
+            f"candidate {normalized!r} was already rejected by the platform for this "
+            "project; re-derive the flag instead of resubmitting the same string"
+        )
     key = hashlib.sha256(f"{project_id}\0{normalized}".encode()).hexdigest()
     now = utcnow()
     row = connection.execute(

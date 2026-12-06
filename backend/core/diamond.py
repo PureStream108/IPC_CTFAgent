@@ -184,8 +184,11 @@ class Diamond:
         """Create one follow-up intent after a real graph-state checkpoint change."""
         if detail.project.category == "pentest":
             from backend.pentest.store import plan_next
+            from backend.memory.memory_store import MemoryStore
+            from backend.memory.recall import recall_for_project
             with self.db.connect() as conn:
-                return plan_next(conn, project_id, detail, trigger, max_open=min(2, self.config.runtime.max_members_per_report))
+                methods = recall_for_project(conn, project_id, MemoryStore(self.db), self.config.runtime)
+                return plan_next(conn, project_id, detail, trigger, max_open=min(2, self.config.runtime.max_members_per_report), methods=methods)
         open_intents = [intent for intent in detail.intents if intent.to is None]
         if open_intents:
             self.logger.project(

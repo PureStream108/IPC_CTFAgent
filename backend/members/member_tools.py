@@ -28,6 +28,7 @@ import os
 from typing import Any
 
 from backend.core.validation import InputValidationError
+from backend.pentest.models import ACTION_MODELS
 
 TERMINAL_TOOLS = frozenset({"submit_flag", "conclude", "give_up"})
 
@@ -37,7 +38,7 @@ TERMINAL_TOOLS = frozenset({"submit_flag", "conclude", "give_up"})
 SKILL_READ_LIMIT = 32_000
 
 PARALLEL_SAFE_TOOLS = frozenset({
-    "memory_search", "tool_search", "job_status", "job_logs", "artifact_read",
+    "memory_search", "memory_get", "tool_search", "job_status", "job_logs", "artifact_read",
     "list_tools", "get_tool", "skill_read",
 })
 
@@ -50,6 +51,7 @@ TOOL_ACTIONS: dict[str, str] = {
     "install": "install",
     "mcp_tool": "tool",
     "memory_search": "memory",
+    "memory_get": "memory_get",
     "tool_search": "tool_search",
     "list_tools": "list_tools",
     "get_tool": "get_tool",
@@ -122,9 +124,21 @@ MEMBER_TOOLS: tuple[dict[str, Any], ...] = (
     ),
     _tool(
         "memory_search",
-        "Search durable memory for experience from past challenges.",
-        {"query": _STRING, "thought": _STRING},
+        "Search durable memory and the built-in method library. Returns id, category, "
+        "title and a preview; call memory_get with the id to read the stored method.",
+        {
+            "query": _STRING,
+            "category": {"type": "string", "enum": ["knowledge", "tool_usage", "exploit", "lessons"]},
+            "limit": {**_INTEGER, "minimum": 1, "maximum": 10},
+            "thought": _STRING,
+        },
         ["query"],
+    ),
+    _tool(
+        "memory_get",
+        "Read one durable memory in full, by the id returned from memory_search.",
+        {"id": _STRING, "thought": _STRING},
+        ["id"],
     ),
     _tool(
         "tool_search",
@@ -247,8 +261,6 @@ MEMBER_TOOLS: tuple[dict[str, Any], ...] = (
     ),
 )
 
-from backend.pentest.models import ACTION_MODELS
-
 PENTEST_TOOLS = (
     _tool("pentest_board", "Read this project's persistent objectives, scope, constraints, assets, findings, evidence and dependent work.", {}),
     *(_tool("pentest_" + operation, {
@@ -310,6 +322,9 @@ def tools_for_category(category):
     return tools
 
 
+# Legacy action conversion remains available for standalone/replayed sessions.
+# Cross-run memory is no longer advertised on the execution tool surface.
+MEMBER_TOOLS = tuple(tool for tool in MEMBER_TOOLS if tool["name"] not in {"memory_search", "memory_get"})
 MEMBER_TOOL_NAMES = tuple(tool["name"] for tool in MEMBER_TOOLS)
 
 

@@ -87,6 +87,13 @@ class RuntimeConfig(BaseModel):
     max_output_tokens: int = Field(default=32768, gt=0)
     context_token_limit: int = Field(default=0, ge=0)
     compaction_trigger_ratio: float = Field(default=0.75, gt=0.0, le=0.95)
+    max_compactions: int = Field(default=0, ge=0)
+    # A retried turn can compact more than once; past this many attempts the
+    # runtime keeps the projection but stops appending events, so a rebuild
+    # loop cannot grow the transcript without bound.
+    max_compactions_per_turn: int = Field(default=3, ge=1, le=20)
+    rotate_after_compactions_without_progress: int = Field(default=2, ge=0)
+    keep_recent_messages: int = Field(default=8, ge=2, le=64)
     max_turns: int = Field(default=0, ge=0)
     provider_read_timeout: int = Field(default=300, ge=30)
     provider_turn_timeout: int = Field(default=900, ge=30, le=7200)
@@ -100,11 +107,51 @@ class RuntimeConfig(BaseModel):
     ladder_help_minutes: int = Field(default=10, ge=1, le=600)
     ladder_upgrade_minutes: int = Field(default=25, ge=1, le=600)
     ladder_park_minutes: int = Field(default=40, ge=1, le=1440)
-    per_challenge_minutes: int = Field(default=45, ge=10, le=1440)
+    # Scheduling fairness. aging_fix switches the queue from the positional
+    # (parked_rank first) ordering to the cooling -> starvation -> value one.
+    scheduler_aging_fix_enabled: bool = Field(default=True)
+    scheduler_aging_per_hour: float = Field(default=0.25, ge=0.0, le=5.0)
+    scheduler_aging_max_multiplier: float = Field(default=3.0, ge=1.0, le=20.0)
+    scheduler_starvation_minutes: int = Field(default=120, ge=0, le=1440)
+    # Give up on a stop the platform keeps rejecting (409 already finished) after
+    # this many attempts instead of retrying it forever.
+    stop_retry_limit: int = Field(default=3, ge=1, le=20)
+    # Every challenge deserves at least this many attempts before the queue
+    # gives up on it; parked work below the quota outranks fresh work.
+    attempt_quota_per_challenge: int = Field(default=2, ge=0, le=10)
     # Local deadline guard. 0 disables it: the authority is the platform task
     # window or the competition end, never a local constant that stops early.
     run_deadline_guard_minutes: int = Field(default=0, ge=0, le=10080)
     state_write_ratio: float = Field(default=0.85, gt=0.0, le=0.99)
+    # Park lifecycle (plan IV). A parked project is terminal in
+    # projects.status until the scheduler explicitly re-dispatches it; the
+    # reaper reclaims a running project whose seats have been gone this long.
+    # The floor is 5 minutes: one turn p90 is 58s and the longest observed
+    # turn is 461s, so a lower threshold would reap live work.
+    reap_idle_minutes: int = Field(default=15, ge=5, le=1440)
+    park_settle_seconds: int = Field(default=30, ge=5, le=600)
+    park_join_timeout_seconds: int = Field(default=30, ge=1, le=300)
+    # Drain-then-finish (plan V): after the run gate closes, stop every owned
+    # instance concurrently and write run.drain_summary before run.finished.
+    run_drain_budget_seconds: int = Field(default=300, ge=0, le=1800)
+    run_drain_concurrency: int = Field(default=10, ge=1, le=32)
+    # Dispatch-time fact injection (plan VI). Facts are pushed to a member
+    # and never queried: the first dispatch carries a snapshot capped in
+    # characters and items, and every later turn a small [facts] delta.
+    facts_inject_budget_chars: int = Field(default=2000, ge=200, le=20000)
+    facts_inject_max_items: int = Field(default=12, ge=1, le=64)
+    facts_inject_item_chars: int = Field(default=120, ge=20, le=2000)
+    facts_delta_max_chars: int = Field(default=300, ge=80, le=4000)
+    graph_idle_empty_plans: int = Field(default=6, ge=0, le=50)
+    graph_idle_job_progress_seconds: int = Field(default=300, ge=0, le=3600)
+    plan_ledger_max_items: int = Field(default=8, ge=1, le=8)
+    plan_ledger_budget_chars: int = Field(default=800, ge=80, le=8000)
+    plan_bind_refresh_misses: int = Field(default=3, ge=1, le=20)
+    memory_inject_mode: Literal["off", "scheduler"] = "scheduler"
+    memory_recall_style: Literal["tactic", "method"] = "method"
+    collaboration_context_budget_chars: int = Field(default=4000, ge=2048, le=32000)
+    memory_recall_limit: int = Field(default=3, ge=1, le=8)
+    memory_recall_item_chars: int = Field(default=120, ge=20, le=400)
 
     @model_validator(mode="after")
     def _check_ladder_order(self) -> RuntimeConfig:
@@ -118,6 +165,15 @@ class RuntimeConfig(BaseModel):
             raise ValueError(
                 "state_write_ratio must be above compaction_trigger_ratio so STATE is "
                 "written after the automatic compaction, not before it"
+            )
+        if self.facts_inject_item_chars >= self.facts_inject_budget_chars:
+            raise ValueError(
+                "facts_inject_item_chars must stay below facts_inject_budget_chars: "
+                f"got {self.facts_inject_item_chars} / {self.facts_inject_budget_chars}"
+            )
+        if self.facts_delta_max_chars <= len("[facts] "):
+            raise ValueError(
+                "facts_delta_max_chars must leave room for the '[facts] ' prefix"
             )
         return self
 

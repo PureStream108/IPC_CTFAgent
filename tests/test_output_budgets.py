@@ -313,3 +313,58 @@ def test_list_tools_schema_exposes_paging_and_skill_read_limit_is_raised():
     assert SKILL_READ_LIMIT == 32_000
     skill_properties = tools["skill_read"]["parameters"]["properties"]
     assert skill_properties["limit"]["maximum"] == SKILL_READ_LIMIT
+
+def test_artifact_read_failure_is_a_recoverable_tool_error():
+    """A rejected page must not end the native round.
+
+    The reader raises for a path outside the workspace or a collected output
+    file. That used to escape the dispatcher, so one mistyped artifact path
+    killed the whole Member turn instead of returning a tool error the model
+    could react to.
+    """
+
+    import asyncio
+    from types import SimpleNamespace as _Namespace
+
+    def broken(path, **kwargs):
+        raise ValueError("artifact is unavailable or outside this workspace")
+
+    solver, _logger = _member(sandbox=_Namespace(read_page=broken))
+    result = asyncio.run(solver._dispatch(
+        "proj", "intent", "misc",
+        MemberAction(kind="artifact_read", args={"path": "/workspace/shared/missing.log"}),
+        1, _Namespace(), allow_intent=True,
+    ))
+
+    payload = json.loads(result.observation)
+    assert result.invalid_action is True
+    assert payload["ok"] is False
+    assert "unavailable" in payload["error"]
+    assert "job_logs" in payload["hint"]
+
+
+def test_local_sandbox_reads_the_container_workspace_prefix(tmp_path):
+    """Members name files as /workspace/...; the local backend must resolve it."""
+
+    sandbox = LocalSandbox("container-paths", tmp_path)
+    sandbox.start()
+    target = tmp_path / "shared" / "note.txt"
+    target.parent.mkdir(parents=True)
+    target.write_text("hello", encoding="utf-8")
+
+    assert sandbox.read_page("/workspace/shared/note.txt")["data"] == "hello"
+    with pytest.raises(ValueError):
+        sandbox.read_page("/workspace/../../outside.txt")
+
+
+def test_the_local_artifact_hint_path_is_readable(tmp_path):
+    """The path the bash hint recommends must be openable by artifact_read."""
+
+    sandbox = LocalSandbox("hint-paths", tmp_path)
+    result = sandbox.exec(
+        f'"{sys.executable}" -c "import sys;sys.stdout.buffer.write(b\'y\'*(40000))"'
+    )
+    assert result.ok
+    artifact = result.artifacts["stdout"]
+    assert sandbox.read_page(artifact["path"], limit=16)["data"] == "y" * 16
+

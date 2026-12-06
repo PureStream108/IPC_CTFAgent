@@ -30,6 +30,22 @@ _recovery_logger = logging.getLogger(__name__)
 
 _EVENT_KEY_REUSE_MESSAGE = "event key reused with different content"
 
+def _payload_digest(payload: dict[str, Any]) -> str:
+    """Short stable digest of a payload, used to address an event by content.
+
+    Event keys used to be positional (prefix:epoch:turn): a retried turn or a
+    rebuilt session reused the key with a different payload, the store judged
+    that a poisoned transcript, and the member rebuilt the session -- which then
+    replayed the same turn and collided again. Content addressing makes equal
+    payloads idempotent and different payloads distinct.
+    """
+
+    try:
+        blob = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+    except Exception:  # noqa: BLE001 - a payload must never break the turn loop
+        blob = repr(payload)
+    return hashlib.sha256(blob.encode("utf-8", "replace")).hexdigest()[:12]
+
 
 class ToolExecutor(Protocol):
     def execute(
@@ -218,6 +234,9 @@ class AgentRuntime:
         context_token_limit: int = 0,
         compaction_trigger_ratio: float = 0.75,
         max_compactions: int = 0,
+        max_compactions_per_turn: int = 3,
+        rotate_after_compactions_without_progress: int = 0,
+        progress_probe: Callable[[str, dict[str, Any], Any], bool] | None = None,
         calibration: float = 1.0,
         keep_recent_messages: int = 8,
         model_snapshot: dict[str, Any] | str | None = None,
@@ -248,7 +267,19 @@ class AgentRuntime:
         )
         self.compaction_trigger_ratio = compaction_trigger_ratio
         self.max_compactions = max(0, int(max_compactions or 0))
+        self.max_compactions_per_turn = max(1, int(max_compactions_per_turn or 3))
+        self._turn_compactions: dict[int, int] = {}
+        self._turn_skip_logged: set[int] = set()
+        self.rotate_after_compactions_without_progress = max(
+            0, int(rotate_after_compactions_without_progress or 0)
+        )
+        self.progress_probe = progress_probe
         self.compactions = 0
+        self.compactions_without_progress = 0
+        self._progress_since_last_compaction = False
+        self._last_progress_reason = ""
+        self._progress_artifacts: set[tuple[str, str]] = set()
+        self.rotation_requested: dict[str, Any] | None = None
         self.calibration = calibration
         self.keep_recent_messages = max(2, keep_recent_messages)
         self.parallel_safe = parallel_safe or (lambda _name: False)
@@ -300,6 +331,16 @@ class AgentRuntime:
         except (TypeError, ValueError):
             return 0
 
+    def _content_key(self, base: str, turn: int, payload: dict[str, Any]) -> str:
+        """Content-addressed event key that keeps the turn as the first field.
+
+        The prefix contract matters: the resume path derives completed turns from
+        the event key segment right after "provider:", so the turn has to stay
+        exactly there and the digest is appended instead of inserted.
+        """
+
+        return f"{base}:{turn}:{_payload_digest(payload)}"
+
     def _all_events(self) -> list[dict]:
         events: list[dict] = []
         after = 0
@@ -338,7 +379,9 @@ class AgentRuntime:
                 if event["kind"] in ("provider_messages", "user_message"):
                     messages.extend(event["payload"].get("messages", []))
                     if event["event_key"].startswith("provider:"):
-                        with_turn = event["event_key"].partition(":")[2]
+                        # Keys may carry a content digest after the turn:
+                        # provider:{turn} or provider:{turn}:{digest}.
+                        with_turn = event["event_key"].partition(":")[2].partition(":")[0]
                         if with_turn.isdigit():
                             self._completed_turns = max(
                                 self._completed_turns, int(with_turn)
@@ -431,6 +474,52 @@ class AgentRuntime:
 
         return self._call_state_index().get(call_id)
 
+    def mark_progress(self, reason: str = "") -> None:
+        """Record new evidence since the last compaction.
+
+        A session that is still learning (a new fact, flag, pentest record or
+        artifact) must be allowed to keep compacting instead of being
+        rotated off a live lead. A dead-end session never calls this, which is
+        the signal the progress-aware rotation guard reacts to.
+        """
+        self._progress_since_last_compaction = True
+        self.compactions_without_progress = 0
+        self._last_progress_reason = str(reason or "")[:120]
+
+    def _tool_progress(self, name: str, arguments: dict[str, Any], output: Any) -> bool:
+        """Return True when one tool result carries evidence of progress."""
+        if self.progress_probe is not None:
+            try:
+                return bool(self.progress_probe(name, arguments, output))
+            except Exception:
+                _recovery_logger.debug("progress probe failed", exc_info=True)
+                return False
+        if not isinstance(output, dict):
+            return False
+        action = str(output.get("graph_action") or "")
+        if action == "fact":
+            return True
+        if action == "pentest" and name != "pentest_board":
+            return True
+        terminal = str(output.get("terminal") or "")
+        if terminal in {"flag", "concluded", "solved", "completed"}:
+            return True
+        process = output.get("process")
+        if isinstance(process, dict) and isinstance(process.get("artifacts"), dict):
+            for entry in process["artifacts"].values():
+                if not isinstance(entry, dict):
+                    continue
+                key = (str(entry.get("path") or ""), str(entry.get("sha256") or ""))
+                if key == ("", "") or key in self._progress_artifacts:
+                    continue
+                self._progress_artifacts.add(key)
+                return True
+        return False
+
+    def _note_tool_progress(self, call: ToolCall, output: Any) -> None:
+        if self._tool_progress(call.name, call.arguments, output):
+            self.mark_progress(call.name)
+
     def _needs_compaction(self, messages: list[dict[str, Any]]) -> tuple[bool, dict]:
         """Decide whether to compact, preferring the token budget over bytes."""
         estimate = estimate_tokens(messages, calibration=self.calibration)
@@ -506,19 +595,44 @@ class AgentRuntime:
             needed, detail = self._needs_compaction(messages)
             if not needed:
                 return messages
+            attempts = self._turn_compactions.get(turn, 0)
+            if attempts >= self.max_compactions_per_turn:
+                # Pathological replay: keep the projection but stop appending,
+                # so a rebuild loop cannot grow the transcript without bound.
+                _, compacted = deterministic_summary(
+                    messages, keep_recent=self.keep_recent_messages
+                )
+                if turn not in self._turn_skip_logged:
+                    self._turn_skip_logged.add(turn)
+                    skip_payload = {"status": "compaction.skipped", "turn": turn,
+                                    "attempts": attempts, **detail}
+                    self._append(self._content_key("compact-skipped", turn, skip_payload),
+                                 "status", skip_payload)
+                return compacted
+            self._turn_compactions[turn] = attempts + 1
         self._maybe_write_state(detail)
 
         # A manual compaction can run twice at the same turn number, so its
-        # event keys carry a counter; the automatic ones stay turn-scoped so a
-        # retried turn rewrites the same events instead of stacking new ones.
+        # event keys carry a counter. Automatic ones are addressed by the exact
+        # payload: a retried turn keeps the turn number but not the content, so
+        # a positional key collided with the durable event of the previous
+        # attempt and was read as a poisoned transcript (one challenge in
+        # bctf-2026 rebuilt 236 sessions on compact-start:1:67 this way).
         suffix = (
             f"manual:{self._writer_epoch()}:{self.compactions + 1}"
             if force
             else f"{self._writer_epoch()}:{turn}"
         )
+
+        def event_key(base: str, payload: dict[str, Any]) -> str:
+            """Manual keys stay counter-scoped; automatic ones are content-addressed."""
+
+            if force:
+                return f"{base}:{suffix}"
+            return f"{base}:{suffix}:{_payload_digest(payload)}"
         started = time.monotonic()
-        self._append(f"compact-start:{suffix}", "status",
-                     {"status": "compaction.started", "turn": turn, **detail})
+        start_payload = {"status": "compaction.started", "turn": turn, **detail}
+        self._append(event_key("compact-start", start_payload), "status", start_payload)
 
         summary: Any
         compacted: list[dict[str, Any]]
@@ -526,11 +640,12 @@ class AgentRuntime:
             summary, compacted = deterministic_summary(
                 messages, keep_recent=self.keep_recent_messages
             )
-            self._append(
-                f"compact-degraded:{suffix}", "error",
-                {**detail, "status": "no_compressor",
-                 "note": "compacted deterministically; no semantic summarizer configured"},
-            )
+            degraded_payload = {
+                **detail, "status": "no_compressor",
+                "note": "compacted deterministically; no semantic summarizer configured",
+            }
+            self._append(event_key("compact-degraded", degraded_payload),
+                         "error", degraded_payload)
         else:
             try:
                 summary, compacted = self.compressor(messages)
@@ -541,11 +656,12 @@ class AgentRuntime:
                 summary, compacted = deterministic_summary(
                     messages, keep_recent=self.keep_recent_messages
                 )
-                self._append(
-                    f"compact-degraded:{suffix}", "error",
-                    {**detail, "status": "compressor_failed",
-                     "error": f"{type(exc).__name__}: {exc}"[:2000]},
-                )
+                degraded_payload = {
+                    **detail, "status": "compressor_failed",
+                    "error": f"{type(exc).__name__}: {exc}"[:2000],
+                }
+                self._append(event_key("compact-degraded", degraded_payload),
+                             "error", degraded_payload)
         from backend.sandbox.output import preview_text
 
         summary_budget = max(1024, min(8192, self.context_bytes // 8))
@@ -564,20 +680,54 @@ class AgentRuntime:
             "output_bytes": len(json.dumps(compacted, ensure_ascii=False).encode("utf-8")),
             "degraded": fallback or bool(metadata.get("degraded_reason")), **metadata,
         }}
+        progressed = self._progress_since_last_compaction
+        self._progress_since_last_compaction = False
+        if progressed:
+            self.compactions_without_progress = 0
+        else:
+            self.compactions_without_progress += 1
         self.compactions += 1
         self.last_compaction = payload
-        self._append(f"compact:{suffix}", "context_compacted",
-                     {**payload, "count": self.compactions, "limit": self.max_compactions})
-        if self.max_compactions and self.compactions >= self.max_compactions:
-            from backend.agent.session import SessionNeedsRebuild
-
-            raise SessionNeedsRebuild(
-                "context compacted " + str(self.compactions) + " time(s) in one attempt; "
-                "hand this challenge to a fresh seat instead of rewriting the same dead end",
-                reason="compaction_limit",
-            )
-        self._append(f"compact-end:{suffix}", "status",
-                     {"status": "compaction.completed", "turn": turn, **payload["metrics"]})
+        # A compaction used to raise SessionNeedsRebuild here. That ending was
+        # counter-productive: the orchestrator re-dispatched the same intent to
+        # the same Member on the same session, so the "fresh seat" never
+        # happened and a dead-end session (f2-05, 204 calls) kept burning
+        # tokens. The rotation request is now explicit: the run loop returns a
+        # rotate result and the competition layer moves the seat. A session
+        # that is still producing evidence may keep compacting; only a run of
+        # compactions without progress is terminal.
+        rotation_reason = ""
+        if not force:
+            if self.max_compactions and self.compactions >= self.max_compactions:
+                rotation_reason = "max_compactions"
+            elif (
+                self.rotate_after_compactions_without_progress
+                and self.compactions_without_progress
+                >= self.rotate_after_compactions_without_progress
+            ):
+                rotation_reason = "no_progress"
+        compacted_payload = {
+            **payload, "count": self.compactions, "limit": self.max_compactions,
+            "without_progress": self.compactions_without_progress,
+            "rotation": rotation_reason or None,
+        }
+        self._append(event_key("compact", compacted_payload),
+                     "context_compacted", compacted_payload)
+        if rotation_reason:
+            self.rotation_requested = {
+                "reason": rotation_reason,
+                "turn": turn,
+                "compactions": self.compactions,
+                "without_progress": self.compactions_without_progress,
+                "limit": self.max_compactions,
+            }
+            rotation_payload = {
+                "status": "compaction.rotation_requested", **self.rotation_requested,
+            }
+            self._append(event_key("compact-rotation", rotation_payload),
+                         "status", rotation_payload)
+        end_payload = {"status": "compaction.completed", "turn": turn, **payload["metrics"]}
+        self._append(event_key("compact-end", end_payload), "status", end_payload)
         self._state_written_ratio = 0.0
         record = getattr(self.writer, "record_compaction", None)
         if callable(record):
@@ -587,6 +737,25 @@ class AgentRuntime:
              **detail}
         )
         return compacted_history(payload)
+
+    def _rotation_result(self, turn_number: int, last_text: str) -> SessionResult | None:
+        """Return the pending rotation before another provider call is spent.
+
+        The compaction itself already happened and is durable. Returning here
+        (instead of raising) lets the caller hand the seat to a different
+        worker while the next attempt replays the compacted projection.
+        """
+        requested = self.rotation_requested
+        if not requested:
+            return None
+        self.writer.save_checkpoint(
+            {"turn": turn_number, "status": "rotated", **requested}
+        )
+        self._append(
+            f"rotation:{self._writer_epoch()}:{turn_number}", "status",
+            {"status": "session.rotation", **requested},
+        )
+        return SessionResult("rotate", max(0, turn_number - 1), last_text)
 
     def _maybe_write_state(self, detail: dict[str, Any]) -> None:
         """T2: refresh the scheduling document before the context is rewritten.
@@ -916,8 +1085,10 @@ class AgentRuntime:
     def _provider_callbacks(self, turn: int):
         sequences = getattr(self, "recon_sequences", [])
         if sequences:
-            self._append(f"recon-context:{self._writer_epoch()}:{turn}", "status",
-                         {"status": "recon.in_provider_context", "turn": turn, "sequences": sequences})
+            recon_payload = {"status": "recon.in_provider_context", "turn": turn,
+                             "sequences": sequences}
+            self._append(self._content_key("recon-context", turn, recon_payload),
+                         "status", recon_payload)
             self.recon_sequences = []
         recorder = getattr(self.writer, "record_provider_progress", None)
         if callable(recorder):
@@ -965,6 +1136,7 @@ class AgentRuntime:
             f"tool-result:{call.id}", "tool_result",
             {"id": call.id, "message": result_message},
         )
+        self._note_tool_progress(call, output)
         return result_message
 
     @staticmethod
@@ -1041,10 +1213,9 @@ class AgentRuntime:
                 "provider rejected the transcript and no tool-order repair applies",
                 reason="invalid_tool_order",
             ) from exc
-        self._append(
-            f"session-heal:{turn_number}", "status",
-            {"status": "tool_order_repaired", "reason": "invalid_tool_order"},
-        )
+        heal_payload = {"status": "tool_order_repaired", "reason": "invalid_tool_order"}
+        self._append(self._content_key("session-heal", turn_number, heal_payload),
+                     "status", heal_payload)
         self.writer.save_checkpoint(
             {"turn": turn_number, "status": "tool_order_repaired",
              "reason": "invalid_tool_order"}
@@ -1066,6 +1237,9 @@ class AgentRuntime:
             if self.before_turn is not None:
                 messages.extend(self.before_turn(self))
             messages = self._compact(messages, turn_number)
+            rotated = self._rotation_result(turn_number, last_text)
+            if rotated is not None:
+                return rotated
             deltas: list[str] = []
             first_response, provider_completed = self._provider_callbacks(turn_number)
 
@@ -1104,9 +1278,10 @@ class AgentRuntime:
             provider_completed()
             truncated_attempts = 0
             last_text = turn.text
+            provider_payload = {"messages": turn.messages, "text": "".join(deltas)}
             self._append(
-                f"provider:{turn_number}", "provider_messages",
-                {"messages": turn.messages, "text": "".join(deltas)},
+                self._content_key("provider", turn_number, provider_payload),
+                "provider_messages", provider_payload,
             )
             self._record_usage(turn_number, "completed", getattr(turn, "usage", None))
             messages.extend(turn.messages)
@@ -1120,9 +1295,10 @@ class AgentRuntime:
             repeat_count = repeat_count + 1 if signature == last_signature else 1
             last_signature = signature
             if repeat_count >= self.repeated_batch_limit:
+                loop_payload = {"signature": signature, "repetitions": repeat_count}
                 self._append(
-                    f"loop:{turn_number}", "loop_detected",
-                    {"signature": signature, "repetitions": repeat_count},
+                    self._content_key("loop", turn_number, loop_payload),
+                    "loop_detected", loop_payload,
                 )
                 raise RuntimeError("provider repeated an identical tool batch without progress")
 
@@ -1163,6 +1339,9 @@ class AgentRuntime:
             if self.before_turn is not None:
                 messages.extend(self.before_turn(self))
             messages = await asyncio.to_thread(self._compact, messages, turn_number)
+            rotated = self._rotation_result(turn_number, last_text)
+            if rotated is not None:
+                return rotated
             deltas: list[str] = []
             first_response, provider_completed = self._provider_callbacks(turn_number)
 
@@ -1202,9 +1381,10 @@ class AgentRuntime:
             provider_completed()
             truncated_attempts = 0
             last_text = turn.text
+            provider_payload = {"messages": turn.messages, "text": "".join(deltas)}
             self._append(
-                f"provider:{turn_number}", "provider_messages",
-                {"messages": turn.messages, "text": "".join(deltas)},
+                self._content_key("provider", turn_number, provider_payload),
+                "provider_messages", provider_payload,
             )
             self._record_usage(turn_number, "completed", getattr(turn, "usage", None))
             messages.extend(turn.messages)
@@ -1218,9 +1398,10 @@ class AgentRuntime:
             repeat_count = repeat_count + 1 if signature == last_signature else 1
             last_signature = signature
             if repeat_count >= self.repeated_batch_limit:
+                loop_payload = {"signature": signature, "repetitions": repeat_count}
                 self._append(
-                    f"loop:{turn_number}", "loop_detected",
-                    {"signature": signature, "repetitions": repeat_count},
+                    self._content_key("loop", turn_number, loop_payload),
+                    "loop_detected", loop_payload,
                 )
                 raise RuntimeError("provider repeated an identical tool batch without progress")
 

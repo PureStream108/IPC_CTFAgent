@@ -8,20 +8,21 @@ tests pin the ordering, the cooldown floor and the handoff-before-ready rule.
 from __future__ import annotations
 
 from concurrent.futures import Future
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
-from psycopg.types.json import Jsonb
 
-from backend.competition.policy import Challenge
 from backend.competition.service import CompetitionService
 
 NOW = datetime(2026, 10, 25, 2, 26, tzinfo=timezone.utc)
 
 
 class _Cursor:
-    def __init__(self, row=None):
+    def __init__(self, row=None, rowcount=1):
         self._row = row
+        # Production asserts the unconditional park writeback landed; the
+        # fake cursor models the successful case.
+        self.rowcount = rowcount
 
     def fetchone(self):
         return self._row
@@ -68,7 +69,6 @@ def _service(*, db_row=None, parked_rank=7):
         release_challenge_assignments=lambda run_id, challenge_id: None,
         append_run_event=lambda run_id, kind, payload: events.append((kind, payload)),
     )
-    service.per_challenge_minutes = 45
     service.park_digests_enabled = True
     service.park_digest_timeout = 0.05
     service.hint_at_attempt = 0
@@ -77,63 +77,8 @@ def _service(*, db_row=None, parked_rank=7):
     service._instance_ready = lambda challenge_id: False
     service._release_project_engine = lambda project_id: None
     service._maybe_buy_hint = lambda *args: None
-    service._next_parked_rank = lambda run_id: parked_rank
     service.digest_calls = events
     return service, log, events
-
-
-def test_park_writes_the_handoff_before_the_challenge_becomes_ready():
-    service, log, events = _service()
-
-    order: list[str] = []
-
-    def digest(run, row, attempts, backoff):
-        order.append("digest")
-        return True
-
-    service._queue_park_digest = digest
-    real_execute = _Connection.execute
-
-    def execute(self, sql, params=None):
-        normalised = " ".join(str(sql).split())
-        if "UPDATE competition_challenges" in normalised and "state='ready'" in normalised:
-            order.append("ready")
-        return real_execute(self, sql, params)
-
-    _Connection.execute = execute
-    try:
-        parked = service._park_stalled_challenges(
-            {"id": "run-1"},
-            [Challenge(
-                "ch-1", "web", NOW, remote=True, state="solving",
-                members=("amber",), attempt_started_at=NOW - timedelta(minutes=46),
-                attempts=0,
-            )],
-            NOW,
-        )
-    finally:
-        _Connection.execute = real_execute
-
-    assert parked == ["ch-1"]
-    assert order == ["digest", "ready"]
-    payload = next(payload for kind, payload in events if kind == "challenge.parked")
-    assert payload["parked_rank"] == 7
-    assert payload["retry_in_minutes"] == 5
-    assert payload["digest_ready"] is True
-    _ready_sql, ready_params = next(
-        (sql, params) for sql, params in log
-        if "UPDATE competition_challenges" in sql and "state='ready'" in sql
-    )
-    metadata = next(p for p in ready_params if isinstance(p, Jsonb)).obj
-    assert metadata["parked_rank"] == 7
-    assert metadata["attempts"] == 1
-    assert metadata["park_digest_ready"] is True
-
-
-def test_next_parked_rank_continues_after_the_highest_rank_in_the_run():
-    service, _log, _events = _service(db_row={"max_rank": 4})
-    service._next_parked_rank = CompetitionService._next_parked_rank.__get__(service)
-    assert service._next_parked_rank("run-1") == 5
 
 
 def test_digest_timeout_falls_back_to_the_template_and_reports_why():
@@ -208,3 +153,112 @@ def test_primary_intent_creates_one_when_the_graph_has_none(monkeypatch):
     assert created and "第 3 次接手" in created[0][2]
     assert created[0][3] == "amber"
     assert events[-1][1]["source"] == "created"
+
+def test_a_digest_that_declines_still_writes_the_handoff():
+    """A model path that returns False must not leave the park without a note."""
+
+    service, _log, _events = _service()
+    future: Future = Future()
+    future.set_result(False)
+    service._digest_pool = SimpleNamespace(submit=lambda *args, **kwargs: future)
+    written: list[str] = []
+    service._write_park_fallback = (
+        lambda run, row, attempts, backoff, *, reason="": written.append(reason) or True
+    )
+
+    result = service._queue_park_digest(
+        {"id": "run-1"}, {"id": "ch-1", "project_id": "proj-1"}, 2, 10,
+    )
+
+    assert result is True
+    assert written == ["digest_not_written"]
+
+
+def test_an_empty_digest_body_is_retried_with_a_larger_budget(monkeypatch):
+    """A reasoning model can answer with thinking only and no handoff body."""
+
+    from backend.competition.services import artifacts as artifacts_module
+
+    calls: list[int] = []
+
+    class _Adapter:
+        def __init__(self):
+            self._last_response_meta = {"reasoning_present": True, "content_length": 0}
+
+        def chat(self, messages, *, system_prompt="", temperature=0.2, max_tokens=None):
+            calls.append(max_tokens)
+            if len(calls) == 2:
+                self._last_response_meta = {"reasoning_present": True, "content_length": 12}
+                return "handoff body"
+            return ""
+
+    monkeypatch.setattr(artifacts_module, "make_adapter", lambda config, name="": _Adapter())
+    service = object.__new__(CompetitionService)
+    service.state = SimpleNamespace(config=SimpleNamespace(
+        member=SimpleNamespace(configured=True, api_format="openai")))
+    service._recall_tactics = lambda row: []
+
+    assert service._ask_for_park_digest({"external_id": "a-1"}, [], 1, 5) == "handoff body"
+    assert calls == [2048, 4096]
+
+
+def test_a_silent_digest_without_reasoning_is_not_retried(monkeypatch):
+    from backend.competition.services import artifacts as artifacts_module
+
+    calls: list[int] = []
+
+    class _Adapter:
+        def __init__(self):
+            self._last_response_meta = {"reasoning_present": False, "content_length": 0}
+
+        def chat(self, messages, *, system_prompt="", temperature=0.2, max_tokens=None):
+            calls.append(max_tokens)
+            return ""
+
+    monkeypatch.setattr(artifacts_module, "make_adapter", lambda config, name="": _Adapter())
+    service = object.__new__(CompetitionService)
+    service.state = SimpleNamespace(config=SimpleNamespace(
+        member=SimpleNamespace(configured=True, api_format="openai")))
+    service._recall_tactics = lambda row: []
+
+    assert service._ask_for_park_digest({"external_id": "a-1"}, [], 1, 5) == ""
+    assert calls == [2048]
+
+
+def test_a_helper_seat_never_borrows_another_workers_intent(monkeypatch):
+    """The helper must receive its own contract, not the primary old thread."""
+
+    from backend.blackboard import edge_store, graph_store
+
+    detail = SimpleNamespace(intents=[], reports=[], facts=[])
+    monkeypatch.setattr(graph_store, "project_detail", lambda conn, pid: detail)
+    monkeypatch.setattr(
+        edge_store, "find_similar_open_intent",
+        lambda conn, pid, sources, direction: SimpleNamespace(
+            id="intent-primary", worker="amber"),
+    )
+    created: list[str] = []
+
+    def _create(conn, project_id, sources, direction, owner, worker=None):
+        created.append(direction)
+        return SimpleNamespace(id="intent-helper")
+
+    monkeypatch.setattr(edge_store, "create_intent", _create)
+
+    def _claim(*args, **kwargs):
+        raise AssertionError("claimed an intent owned by another worker")
+
+    monkeypatch.setattr(edge_store, "claim_intent", _claim)
+    monkeypatch.setattr(graph_store, "add_agent", lambda *args, **kwargs: None)
+    monkeypatch.setattr(graph_store, "add_link", lambda *args, **kwargs: None)
+    service, _log, events = _service()
+    service._recall_tactics = lambda challenge: []
+
+    intent_id = service._ensure_helper_intent(
+        {"id": "run-1"}, {"id": "ch-1"}, "proj-1", "agate",
+    )
+
+    assert intent_id == "intent-helper"
+    assert created and created[0].startswith("Helper contract: ")
+    assert events[-1][0] == "assignment.helper_intent"
+

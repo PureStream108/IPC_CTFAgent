@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 ProjectStatus = Literal[
     "created",
     "running",
+    "parked",
     "flag_found",
     "solved",
     "completed",
