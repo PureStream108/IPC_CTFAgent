@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -26,7 +27,14 @@ def client(tmp_path):
 def test_index_served(client):
     r = client.get("/")
     assert r.status_code == 200
-    body = r.text
+    page = r.text
+    assert '<style>' not in page and '<script>' not in page
+    sources = []
+    for url in re.findall(r'<script src="(/static/js/[^"]+)"', page):
+        asset = client.get(url)
+        assert asset.status_code == 200, url
+        sources.append(asset.text)
+    body = '\n'.join([page, *sources])
     assert "ipcApp" in body
     assert "CTF_Agent" not in body
     assert ">IPC Agent<" in body
@@ -65,13 +73,13 @@ def test_index_served(client):
         "closeProjectWP", "applyProjectWPUpdate", "wpDisplayHTML",
     ):
         assert token in body
-    project_wp = body.split('x-show="showWP"', 1)[1].split('x-show="pentestDetailOpen"', 1)[0]
+    project_wp = page.split('x-show="showWP"', 1)[1].split('x-show="pentestDetailOpen"', 1)[0]
     assert 'x-show="wpSource===\'project\'"' in project_wp
     assert 'aria-label="Writeup 显示模式"' in project_wp
     assert 'x-html="wpDisplayHTML()"' in project_wp
     assert 'x-text="wpText"' in project_wp
     assert 'wpSource===\'project\' ? closeProjectWP() : showWP=false' in project_wp
-    global_wp = body.split('x-show="showGlobalWP"', 1)[1].split('x-show="showWP"', 1)[0]
+    global_wp = page.split('x-show="showGlobalWP"', 1)[1].split('x-show="showWP"', 1)[0]
     assert "wpViewMode" not in global_wp
     assert "wpLiveStatus" not in global_wp
     pentest_js = (REPO_ROOT / "frontend/pentest.js").read_text(encoding="utf-8")
@@ -223,7 +231,7 @@ def test_static_assets(client):
     for path in ("/static/vendor/cytoscape.min.js", "/static/vendor/dagre.min.js",
                  "/static/vendor/cytoscape-dagre.js", "/static/vendor/alpine.min.js",
                  "/static/vendor/marked.min.js", "/static/vendor/purify.min.js",
-                 "/static/ipc.png"):
+                 "/static/css/app.css", "/static/pentest.js", "/static/ipc.png"):
         assert client.get(path).status_code == 200
 
 

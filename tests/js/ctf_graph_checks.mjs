@@ -1,13 +1,8 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
+import { loadApp } from './load-app.mjs';
 
 const root = process.argv[2] || process.cwd();
-const html = fs.readFileSync(path.join(root, 'frontend/index.html'), 'utf8');
-const start = html.indexOf('function ipcApp()');
-const source = html.slice(start, html.indexOf('</script>', start));
-const factory = new Function('pentestWorkspace', source + '\nreturn ipcApp;')(() => ({}));
-const app = factory();
+const app = loadApp(root);
 app.workspaceMode = 'ctf';
 app.selectedId = 'ctf-demo';
 app.current = {
