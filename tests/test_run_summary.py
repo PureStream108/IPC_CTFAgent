@@ -6,6 +6,8 @@ import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
+import pytest
+
 from backend.competition.service import CompetitionService
 
 NOW = datetime(2026, 10, 25, 2, 26, tzinfo=timezone.utc)
@@ -66,6 +68,7 @@ def _service(tmp_path=None):
         ),
     )
     service.store = SimpleNamespace(
+        plan_metrics=lambda run_id: {"exhausted_challenges": 0, "event_counts": {}, "outcomes": {}},
         challenges=lambda run_id: [
             {"id": "a", "state": "solved", "metadata": {"attempts": 0}},
             {"id": "b", "state": "ready", "metadata": {"attempts": 2}},
@@ -124,3 +127,54 @@ def test_write_run_summary_persists_json(tmp_path):
     service._write_run_summary({"id": "run-1"})
     path = tmp_path / "exports" / "competition" / "run-1-summary.json"
     assert json.loads(path.read_text(encoding="utf-8")) == {"run_id": "run-1", "ok": True}
+
+
+@pytest.mark.postgres
+def test_summary_reads_the_real_assignment_start_time(tmp_path):
+    """Utilisation needs a real created_at column on competition_assignments.
+
+    The reference service computed ``now() - a.created_at`` while the table had
+    no such column; the query raised inside a ``suppress()`` and every run
+    reported zero utilisation. This pins the real schema end to end.
+    """
+
+    from backend.competition.fixture import FixturePlatform
+    from backend.platform.mapping import PlatformChallenge
+    from tests.test_competition_service_fixture import _new_fixture_service
+
+    platform = FixturePlatform(
+        [
+            PlatformChallenge(
+                external_id="remote",
+                title="Remote",
+                category="web",
+                description="summary created_at",
+                remote=True,
+            )
+        ],
+        remote_limit=1,
+    )
+    db, service, _state, _ops, workflow_id = _new_fixture_service(
+        tmp_path, platform, "summary-created-at",
+    )
+    try:
+        run_id = service.start(workflow_id, "summary-created-at-run")["run"]["id"]
+        service.tick()
+        with db.connect() as connection:
+            row = connection.execute(
+                "SELECT count(*) AS n FROM competition_assignments WHERE run_id=%s",
+                (run_id,),
+            ).fetchone()
+            assert int(row["n"]) >= 1
+            connection.execute(
+                "UPDATE competition_assignments "
+                "SET created_at=now()-interval '60 seconds' WHERE run_id=%s",
+                (run_id,),
+            )
+        service._remote_instance_limit = lambda run, platform=None: 1
+        summary = service._run_summary(service.store.get_run(run_id))
+        assert summary["slots"]["limit"] == 1
+        assert summary["slots"]["utilization"] > 0.0
+    finally:
+        service.shutdown()
+        db.close()

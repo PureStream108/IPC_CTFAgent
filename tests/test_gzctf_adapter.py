@@ -5,6 +5,11 @@ from typing import ClassVar
 
 import pytest
 
+from backend.competition.platform import CompetitionPlatform
+from backend.ops.models import PlatformWorkflowSpec
+from backend.platform.gzctf import GZCTFAdapter, GZCTFPreflightError
+from backend.platform.mapping import FieldMapping
+
 
 @pytest.mark.parametrize("value", [1792069200000, "1792069200000", 1792069200, "1792069200"])
 def test_gzctf_instance_epoch_expiry_is_normalized(value):
@@ -34,12 +39,6 @@ def test_gzctf_instance_errors_preserve_classification(status, detail, reason):
     error = _gz_container_error(requests.HTTPError(response=response), "21")
     assert error.reason == reason
     assert error.retry_after == 90
-
-from backend.competition.platform import CompetitionPlatform
-from backend.ops.models import PlatformWorkflowSpec
-from backend.platform.gzctf import GZCTFAdapter, GZCTFPreflightError
-from backend.platform.mapping import FieldMapping
-
 
 class _Response:
     def __init__(self, body: bytes = b"demo", status_code: int = 200):

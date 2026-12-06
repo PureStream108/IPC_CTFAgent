@@ -131,6 +131,11 @@ class _FixtureOps:
 class _FixtureConfig:
     member = None
     limits = SimpleNamespace(max_concurrent_tasks=10)
+    runtime = SimpleNamespace(
+        stop_retry_limit=3,
+        run_drain_budget_seconds=5,
+        run_drain_concurrency=4,
+    )
 
     @staticmethod
     def startup_errors() -> list[str]:
@@ -195,7 +200,7 @@ class _FixtureOrchestrator:
 
 @pytest.mark.parametrize("failure_stage", ["verification", "writeup"])
 def test_correct_closeout_recovers_without_resubmitting_or_releasing_early(tmp_path, monkeypatch, failure_stage):
-    import backend.competition.service as service_module
+    import backend.competition.services.submissions as service_module
 
     platform = FixturePlatform([
         PlatformChallenge(external_id="closeout", title="Closeout", category="misc", description="fixture"),

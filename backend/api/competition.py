@@ -46,6 +46,10 @@ class ControlRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     revision: int = Field(ge=1)
     operation_id: str | None = Field(default=None, min_length=8, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")
+    challenge_id: str | None = None
+    directions: list[str] = Field(default_factory=list, max_length=4)
+    must_intents: list[str] = Field(default_factory=list, max_length=16)
+    ban_repeats: list[str] = Field(default_factory=list, max_length=16)
 
 
 class LimitsRequest(BaseModel):
@@ -153,10 +157,16 @@ def get_members(run_id: str, service: CompetitionService = _GET_COMPETITION_DEPE
 @router.post("/runs/{run_id}/{action}")
 def control_run(
     run_id: str,
-    action: Literal["pause", "resume", "stop", "refresh"],
+    action: Literal["pause", "resume", "stop", "refresh", "reset_exhausted", "steer"],
     body: ControlRequest,
     service: CompetitionService = _GET_COMPETITION_DEPENDENCY,
 ):
+    if action == "steer":
+        if not body.challenge_id:
+            raise HTTPException(status_code=422, detail="steer requires challenge_id")
+        return _call(service.control, run_id, action, body.revision,
+                     operation_id=body.operation_id, challenge_id=body.challenge_id,
+                     directions=body.directions, must_intents=body.must_intents, ban_repeats=body.ban_repeats)
     if body.operation_id:
         return _call(service.control, run_id, action, body.revision, operation_id=body.operation_id)
     return _call(service.control, run_id, action, body.revision)

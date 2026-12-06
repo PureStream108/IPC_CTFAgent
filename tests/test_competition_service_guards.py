@@ -255,3 +255,61 @@ def test_service_pair_and_import_compatibility_seams():
     service._ops_service = SimpleNamespace(_import=old_importer)
     assert service._import_for_run("wf", object(), ["1"], "run") == {"imported": []}
     assert calls == [("wf", ["1"])]
+
+class _RotationConnection:
+    def __init__(self, row):
+        self._row = row
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+    def execute(self, *_args, **_kwargs):
+        row = self._row
+        return SimpleNamespace(fetchone=lambda: row)
+
+
+def _rotation_service(idle_member):
+    service = object.__new__(CompetitionService)
+    service.owner = "coordinator"
+    events = []
+    calls = []
+    service.store = SimpleNamespace(
+        get_run=lambda run_id: {"id": run_id, "status": "running"},
+        handoff_assignment=lambda *args, **kwargs: (
+            calls.append(("handoff", args, kwargs))
+            or {"member": "pearl", "epoch": 2, "challenge_id": "c1"}
+        ),
+        append_run_event=lambda run_id, kind, payload: events.append((kind, payload)),
+    )
+    service.state = SimpleNamespace(
+        db=SimpleNamespace(
+            connect=lambda: _RotationConnection(
+                {"id": "a1", "member": "amber", "run_id": "r1", "challenge_id": "c1"}
+            )
+        )
+    )
+    service._idle_member = lambda _run: idle_member
+    service._restart_seat_project = lambda run, moved: calls.append(("restart", moved))
+    service._rebuild_stalled_seat = lambda run, row: calls.append(("rebuild", row)) or True
+    return service, calls, events
+
+
+def test_rotation_hands_the_seat_to_an_idle_member():
+    service, calls, events = _rotation_service("pearl")
+
+    assert service.rotate_stalled_seat("r1", "c1", "a1", reason="no_progress") is True
+    assert ("handoff", ("a1", "pearl", "coordinator"), {"require_stalled": False}) in calls
+    assert any(item[0] == "restart" for item in calls)
+    assert events[0][0] == "session.rotated"
+    assert events[0][1]["reason"] == "no_progress"
+
+
+def test_rotation_rebuilds_when_no_idle_member_exists():
+    service, calls, events = _rotation_service(None)
+
+    assert service.rotate_stalled_seat("r1", "c1", "a1", reason="no_progress") is True
+    assert any(item[0] == "rebuild" for item in calls)
+    assert events[0][0] == "session.rotation_rebuilt"
