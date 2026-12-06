@@ -120,8 +120,6 @@ Web 控制台提供三类工作面：
 
 ## 🏗️ 系统架构
 
-核心 Python 模块的职责划分与维护入口见 [重构说明](docs/python-refactor.md)。
-
 ### 两条任务路径
 
 ![两条任务路径：共享 Agent 运行时分向 CTF 的 CompetitionRun、双席位协作与平台判题，以及 Pentest 的 Board、Member 和授权目标证据链](image/readme/two-task-paths.gif)
