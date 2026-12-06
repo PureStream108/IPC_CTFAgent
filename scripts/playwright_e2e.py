@@ -74,7 +74,9 @@ def check_pentest_workspace(page, base: str, artifact: Path) -> dict:
     page.wait_for_function("window._ipc.cy?.nodes().some(n => n.data('kind') === 'finding')")
     page.wait_for_function("window._ipc.cy?.scratch('pentestLayouting') === false")
     assert page.evaluate("window._ipc.cy.nodes().map(n=>n.data('kind')).sort()") == ["app", "domain", "endpoint", "evidence", "evidence", "fact", "finding", "finding", "hint", "ip", "service"]
-    assert page.evaluate("window._ipc.cy.edges().map(e=>e.data('curveStyle')).sort()") == ["straight", "straight", "taxi", "taxi", "taxi", "taxi", "unbundled-bezier", "unbundled-bezier", "unbundled-bezier", "unbundled-bezier"]
+    # The pentest canvas draws every edge with one curve style (frontend/pentest.js);
+    # tests/js/pentest_checks.mjs pins the same contract.
+    assert page.evaluate("window._ipc.cy.edges().map(e=>e.data('curveStyle')).sort()") == ["unbundled-bezier"] * 10
     assert page.evaluate("window._ipc.pentestGraphStats()") == {"assets": 5, "clues": 6, "links": 10}
     assert page.evaluate("window._ipc.cy.edges().some(e=>e.data('rel')==='affects' && e.source().data('id')==='" + finding["id"] + "' && e.target().data('id')==='" + app["id"] + "')")
     before = page.evaluate("""() => {
