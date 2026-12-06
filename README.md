@@ -1,6 +1,6 @@
 <h1 align="center">IPC_Agent V1 —— Adapt to Everything</h1>
 
-<p align="center"><img src="frontend/ipc.png" alt="IPC CTF Agent" width="140" /></p>
+<p align="center"><img src="image/obit.png" alt="IPC CTF Agent"/></p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL_v3-blue.svg?logo=gnu&logoColor=white" alt="License: AGPL v3" /></a>
@@ -120,6 +120,8 @@ Web 控制台提供三类工作面：
 
 ## 🏗️ 系统架构
 
+核心 Python 模块的职责划分与维护入口见 [重构说明](docs/python-refactor.md)。
+
 ### 两条任务路径
 
 ![两条任务路径：共享 Agent 运行时分向 CTF 的 CompetitionRun、双席位协作与平台判题，以及 Pentest 的 Board、Member 和授权目标证据链](image/readme/two-task-paths.gif)
@@ -139,7 +141,7 @@ Diamond 在 CTF 里退到题内：补 Intent、生成 WP；
 
 ### CTF 流程
 
-![CTF 流程：从构建任务、确认 Workflow、创建 CompetitionRun 和派席解题，到平台判题、多 Flag 续解、软截止 park 与 solved](image/readme/ctf-flow.gif)
+![CTF 流程：从构建任务、确认 Workflow、创建 CompetitionRun 和派席解题，到平台判题、多 Flag 续解与 solved](image/readme/ctf-flow.gif)
 
 ### Pentest 流程
 
