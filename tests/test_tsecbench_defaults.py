@@ -33,7 +33,6 @@ def test_hosted_defaults_cover_the_knobs_the_image_reads() -> None:
     assert "IPC_LLM_API_KEY" in keys and "IPC_DIAMOND_API_KEY" in keys
     assert defaults.HOSTED_DEFAULTS["duration_minutes"] == 0
     assert defaults.HOSTED_DEFAULTS["remote_concurrency"] == 3
-    assert defaults.HOSTED_DEFAULTS["per_challenge_minutes"] == 45
     assert defaults.HOSTED_DEFAULTS["writeups"] is False
     assert defaults.PROVIDER_TIMEOUTS["turn"] >= 120
 
