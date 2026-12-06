@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from scripts import check_coverage
 
 
@@ -28,4 +30,19 @@ def test_rounding_does_not_bypass_the_eighty_percent_floor(tmp_path, monkeypatch
 
 def test_gate_rejects_a_missing_module_group(tmp_path, monkeypatch):
     reports(tmp_path, monkeypatch, 0, 0)
+    assert check_coverage.main() == 1
+
+
+@pytest.mark.parametrize("moved_file", [
+    "backend/members/execution/native.py",
+    "backend/core/orchestration/dispatch.py",
+    "backend\\members\\execution\\context.py",
+    "backend\\core\\orchestration\\parking.py",
+])
+def test_gate_counts_extracted_agent_code(tmp_path, monkeypatch, moved_file):
+    reports(tmp_path, monkeypatch, 90, 100)
+    path = tmp_path / "coverage.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["files"][moved_file] = {"summary": {"covered_lines": 0, "num_statements": 20}}
+    path.write_text(json.dumps(data), encoding="utf-8")
     assert check_coverage.main() == 1

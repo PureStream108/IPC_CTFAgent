@@ -7,9 +7,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from backend.mcp.mcp_server import SERVER_NAMES
-from backend.tools.catalog import CATALOG_DOCS_PATH, ToolCatalog
-from backend.tools.tool_registry import ToolRegistry
+from backend.mcp.mcp_server import SERVER_NAMES  # noqa: E402 - repository bootstrap above
+from backend.tools.catalog import CATALOG_DOCS_PATH, ToolCatalog  # noqa: E402
+from backend.tools.tool_registry import ToolRegistry  # noqa: E402
 
 REQUIRED_SECTIONS = (
     "## 用途与适用场景",
