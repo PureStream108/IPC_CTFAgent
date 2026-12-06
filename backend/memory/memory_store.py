@@ -26,6 +26,54 @@ class Memory(BaseModel):
     created_at: str
 
 
+def _is_cjk(character: str) -> bool:
+    """True for CJK ideographs, kana and Hangul syllables.
+
+    str.isalnum() already returns True for these, which used to make one long
+    run of Chinese characters a single token. A query for 注入 then never matched
+    a body that says 注入漏洞利用, because tokens are compared exactly.
+    """
+
+    code = ord(character)
+    return (
+        0x3400 <= code <= 0x4DBF
+        or 0x4E00 <= code <= 0x9FFF
+        or 0xF900 <= code <= 0xFAFF
+        or 0x3040 <= code <= 0x30FF
+        or 0xAC00 <= code <= 0xD7AF
+    )
+
+
+def _emit_cjk_run(run: str) -> list[str]:
+    """Whole run plus its character bigrams; a unigram only for one character."""
+
+    tokens = [run]
+    if len(run) == 1:
+        return tokens
+    tokens.extend(run[index:index + 2] for index in range(len(run) - 1))
+    return tokens
+
+
+def _emit_run(run: str) -> list[str]:
+    """Split one alnum run into script segments and tokenize each segment."""
+
+    tokens: list[str] = []
+    segment: list[str] = []
+    segment_cjk = False
+    for character in run:
+        cjk = _is_cjk(character)
+        if segment and cjk != segment_cjk:
+            text = "".join(segment)
+            tokens.extend(_emit_cjk_run(text) if segment_cjk else [text])
+            segment = []
+        segment_cjk = cjk
+        segment.append(character)
+    if segment:
+        text = "".join(segment)
+        tokens.extend(_emit_cjk_run(text) if segment_cjk else [text])
+    return tokens
+
+
 def _tokenize(text: str) -> list[str]:
     output: list[str] = []
     current: list[str] = []
@@ -33,10 +81,10 @@ def _tokenize(text: str) -> list[str]:
         if character.isalnum() or character == "_":
             current.append(character)
         elif current:
-            output.append("".join(current))
+            output.extend(_emit_run("".join(current)))
             current = []
     if current:
-        output.append("".join(current))
+        output.extend(_emit_run("".join(current)))
     return output
 
 
@@ -121,6 +169,64 @@ class MemoryStore:
             self._mirror_to_disk(memory)
         return memory
 
+    def seed(self, entries: list[dict], *, mirror: bool = True) -> int:
+        """Insert built-in entries under explicit ids, skipping ones already stored.
+
+        Seeding is idempotent: an entry that already exists under the same id is
+        left untouched, so editing the seed file never rewrites an operator's store
+        and a re-run after a partial failure only fills the gaps.
+        """
+
+        inserted = 0
+        with self.db.connect() as connection:
+            for entry in entries:
+                category = str(entry.get("category") or "")
+                if category not in CATEGORIES:
+                    raise ValueError(f"unknown category: {category}")
+                memory = Memory(
+                    id=str(entry["id"]),
+                    category=category,
+                    title=str(entry.get("title") or ""),
+                    content=str(entry.get("content") or ""),
+                    tags=[str(tag) for tag in entry.get("tags") or []],
+                    project_id=None,
+                    source="builtin",
+                    created_at=_utcnow(),
+                )
+                cursor = connection.execute(
+                    """
+                    INSERT INTO memories (id, category, title, content, tags, project_id, source, created_at)
+                    VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s, %s)
+                    ON CONFLICT (id) DO NOTHING
+                    """,
+                    (
+                        memory.id,
+                        memory.category,
+                        memory.title,
+                        memory.content,
+                        json.dumps(memory.tags, ensure_ascii=False),
+                        memory.project_id,
+                        memory.source,
+                        memory.created_at,
+                    ),
+                )
+                if cursor.rowcount and mirror:
+                    self._mirror_to_disk(memory)
+                inserted += max(0, cursor.rowcount)
+        return inserted
+
+    def count(self, source: str | None = None) -> int:
+        """Count stored memories, optionally only those from one source."""
+
+        with self.db.connect() as connection:
+            if source is None:
+                row = connection.execute("SELECT count(*) AS total FROM memories").fetchone()
+            else:
+                row = connection.execute(
+                    "SELECT count(*) AS total FROM memories WHERE source = %s", (source,)
+                ).fetchone()
+        return int(row["total"]) if row else 0
+
     def _insert(
         self,
         connection,
@@ -158,17 +264,16 @@ class MemoryStore:
             ).fetchone()
         return _row_to_memory(row) if row else None
 
-    def list(self, category: str | None = None) -> list[Memory]:
-        with self.db.connect() as connection:
-            if category:
-                rows = connection.execute(
-                    "SELECT * FROM memories WHERE category = %s ORDER BY created_at DESC",
-                    (category,),
-                ).fetchall()
-            else:
-                rows = connection.execute(
-                    "SELECT * FROM memories ORDER BY created_at DESC"
-                ).fetchall()
+    def list(self, category: str | None = None, *, connection=None) -> list[Memory]:
+        if connection is None:
+            with self.db.connect() as conn:
+                return self.list(category, connection=conn)
+        if category:
+            rows = connection.execute(
+                "SELECT * FROM memories WHERE category = %s ORDER BY created_at DESC", (category,),
+            ).fetchall()
+        else:
+            rows = connection.execute("SELECT * FROM memories ORDER BY created_at DESC").fetchall()
         return [_row_to_memory(row) for row in rows]
 
     def delete(self, memory_id: str) -> bool:

@@ -17,6 +17,7 @@ from backend.core.config import AppConfig, load_config, save_config
 from backend.core.logging_util import IPCLogger
 from backend.mcp.mcp_client import MCPRegistry
 from backend.memory.memory_mcp import build_memory_mcp
+from backend.memory.memory_seed import seed_builtin_memories
 from backend.memory.memory_store import MemoryStore
 from backend.platform.presets import deployment_presets
 from backend.sandbox.container_pool import ContainerPool
@@ -62,6 +63,14 @@ class AppState:
             graph_store.reset_project_counter_if_empty(conn)
             self._reserve_existing_project_ids(conn)
         self.memory = MemoryStore(self.db, export_dir=None).configure()
+        # The built-in method library is installed once per database and stays
+        # inert afterwards: seeding skips ids that already exist.
+        try:
+            installed = seed_builtin_memories(self.memory)
+            if installed:
+                _recovery_logger.info("installed %s built-in memories", installed)
+        except Exception as exc:
+            _recovery_logger.warning("built-in memory seed skipped: %s", exc)
         self.registry = ToolRegistry().load()
         self.catalog = ToolCatalog.load(self.registry)
         for directory in (

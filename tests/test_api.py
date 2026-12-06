@@ -583,14 +583,16 @@ def test_memory_derive_writes_to_export_dir(client):
         json={"category": "knowledge", "title": "SSTI", "content": "jinja2 payloads", "tags": ["web"]},
     )
     assert r.status_code == 201
+    memory_id = r.json()["id"]
 
     r = client.post("/memory/derive")
     assert r.status_code == 200
     vault = client.app.state.ipc.memory_export_dir / "vault"
     assert Path(r.json()["vault"]) == vault
     assert (vault / "_index.md").exists()
-    notes = list((vault / "knowledge").glob("*.md"))
-    assert notes and "jinja2 payloads" in notes[0].read_text(encoding="utf-8")
+    notes = list((vault / "knowledge").glob(f"{memory_id}-*.md"))
+    assert len(notes) == 1
+    assert "jinja2 payloads" in notes[0].read_text(encoding="utf-8")
 
 
 def test_export_and_replay(client):
