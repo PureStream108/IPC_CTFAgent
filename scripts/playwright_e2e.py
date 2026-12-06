@@ -11,6 +11,16 @@ from playwright.sync_api import sync_playwright
 
 _recovery_logger = logging.getLogger(__name__)
 
+
+def _platform_base() -> str:
+    """Origin of the deterministic fixture platform.
+
+    Docker keeps the compose hostname; native runs set IPC_E2E_PLATFORM_BASE to
+    the local fake platform (for example http://127.0.0.1:18081).
+    """
+
+    return os.environ.get("IPC_E2E_PLATFORM_BASE", "http://e2e-platform:8080").rstrip("/")
+
 def check_pentest_workspace(page, base: str, artifact: Path) -> dict:
     page.get_by_role("button", name="Pentest", exact=True).first.click()
     page.get_by_role("button", name="New Project", exact=True).click()
@@ -141,7 +151,7 @@ def check_pentest_workspace(page, base: str, artifact: Path) -> dict:
 
 
 def check_tsecbench_multiflag(page, base: str, artifact: Path) -> dict:
-    fixture = "http://e2e-platform:8080"
+    fixture = _platform_base()
     assert page.request.post(f"{fixture}/e2e/tsecbench/reset").ok
     configured = page.request.post(
         f"{base}/api/ops/workflows/tsecbench",
@@ -333,6 +343,11 @@ def main() -> int:
         launch_options = {"headless": True}
         if executable_path:
             launch_options["executable_path"] = executable_path
+        # Native runs use the installed Microsoft Edge instead of a downloaded
+        # Chromium bundle; Docker leaves this unset and keeps Chromium.
+        channel = os.environ.get("IPC_PLAYWRIGHT_CHANNEL", "").strip()
+        if channel:
+            launch_options["channel"] = channel
         browser = playwright.chromium.launch(**launch_options)
         context = browser.new_context()
         context.tracing.start(screenshots=True, snapshots=True, sources=True)
@@ -352,7 +367,7 @@ def main() -> int:
                 "allow_private_networks": True,
                 "challenges": {
                     "platform": "http_json",
-                    "list_url": "http://e2e-platform:8080/api/challenges",
+                    "list_url": f"{_platform_base()}/api/challenges",
                     "list_path": "data",
                     "id_field": "id",
                     "title_field": "name",
@@ -361,7 +376,7 @@ def main() -> int:
                     "attachments_field": "files",
                 },
                 "submit": {
-                    "url": "http://e2e-platform:8080/api/submit",
+                    "url": f"{_platform_base()}/api/submit",
                     "method": "POST",
                     "json_template": {"challenge_id": "{{external_id}}", "flag": "{{flag}}"},
                     "success_path": "verdict",
@@ -439,14 +454,20 @@ def main() -> int:
             if not evidence.get("wp_jobs") or any(job.get("status") != "done" for job in evidence["wp_jobs"]):
                 raise RuntimeError("writeup job did not complete")
             final_snapshot = page.request.get(f"{base}/api/runs/{run_id}").json()
-            assert final_snapshot["run"]["status"] in {"running", "finished"}
+            assert final_snapshot["run"]["status"] == "finished"
             assert all(
                 challenge["state"] == "solved" for challenge in final_snapshot["challenges"]
             ), final_snapshot["challenges"]
+            runs_panel = page.locator('[x-show="showRuns"]')
+            runs_panel.get_by_role("button", name="Refresh", exact=True).click()
             page.wait_for_function(
-                "id => window._ipc.runSnapshot?.run?.id === id", arg=run_id
+                """id => window._ipc.runSnapshot?.run?.id === id
+                  && window._ipc.runSnapshot.run.status === 'finished'
+                  && window._ipc.runSnapshot.challenges.length > 0
+                  && window._ipc.runSnapshot.challenges.every(c => c.state === 'solved')""",
+                arg=run_id,
             )
-            page.locator('[x-show="showRuns"]').get_by_text("Runs", exact=True).first.wait_for()
+            runs_panel.get_by_text("Runs", exact=True).first.wait_for()
             page.screenshot(path=str(artifact / "completed.png"), full_page=True)
             wp_result = check_project_wp(
                 page, base, artifact, run_json["challenges"][0]["project_id"]
