@@ -1,11 +1,12 @@
-from __future__ import annotations
-
 """S3: every command that reaches a container is judged in one place.
 
 Each rule needs a positive and a negative case, and a refusal has to be
 provable without touching Docker: the tests assert that the sandbox was never
 called, because "blocked" only means something if nothing ran.
 """
+
+from __future__ import annotations
+
 
 import pytest
 

@@ -1,24 +1,6 @@
-import fs from 'node:fs';
-import path from 'node:path';
+import { loadApp } from './load-app.mjs';
 
 const root = process.argv[2] || process.cwd();
-const html = fs
-  .readFileSync(path.join(root, 'frontend/index.html'), 'utf8')
-  .split('\r\n')
-  .join('\n');
-
-function extract(signature) {
-  const marker = '\n      ' + signature + '{';
-  const start = html.indexOf(marker);
-  if (start < 0) throw new Error('could not find ' + signature);
-  const bodyStart = start + marker.length;
-  const lineEnd = html.indexOf('\n', bodyStart);
-  const oneLine = html.lastIndexOf('},', lineEnd);
-  const multiLine = html.indexOf('\n      },', bodyStart);
-  const end = oneLine > bodyStart ? oneLine : multiLine;
-  if (end < 0) throw new Error('could not find the end of ' + signature);
-  return html.slice(bodyStart, end);
-}
 
 function check(condition, message) {
   if (!condition) throw new Error(message);
@@ -33,6 +15,7 @@ globalThis.localStorage = {
 };
 
 const app = {
+  ...loadApp(root),
   wpSource: 'project',
   wpViewMode: 'preview',
   wpText: '# Hello',
@@ -49,21 +32,6 @@ const app = {
   $nextTick(callback) { callback(); },
   renderMarkdown(text) { return '<h1>' + text.replace(/^# /, '') + '</h1>'; },
 };
-
-for (const [name, signature] of [
-  ['setWPView', 'setWPView(mode)'],
-  ['wpDisplayHTML', 'wpDisplayHTML()'],
-  ['applyProjectWPUpdate', 'applyProjectWPUpdate(payload)'],
-  ['stopProjectWPLive', 'stopProjectWPLive()'],
-  ['closeProjectWPLive', 'closeProjectWPLive()'],
-  ['wpLiveLabel', 'wpLiveLabel()'],
-  ['wpLiveDotClass', 'wpLiveDotClass()'],
-  ['wpLiveTextClass', 'wpLiveTextClass()'],
-  ['connectProjectWPStream', 'connectProjectWPStream(projectId)'],
-]) {
-  const args = signature.slice(signature.indexOf('(') + 1, signature.lastIndexOf(')'));
-  app[name] = new Function(args, extract(signature)).bind(app);
-}
 
 check(app.wpDisplayHTML().includes('<h1>Hello</h1>'), 'project preview did not render markdown');
 app.setWPView('source');

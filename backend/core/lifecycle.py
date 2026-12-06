@@ -3,8 +3,14 @@ from __future__ import annotations
 from backend.blackboard import graph_store
 
 TRANSITIONS = {
-    "created": {"running", "stopped"},
-    "running": {"completed", "flag_found", "stopped", "timeout", "infra_error", "failed"},
+    "created": {"running", "stopped", "parked"},
+    # "parked" is the terminal state a reclaimed project is parked into
+    # projects.status. The scheduler owns re-dispatch and explicitly moves it
+    # back to "running"; stopping a parked project is always legal.
+    "running": {
+        "completed", "flag_found", "stopped", "timeout", "infra_error",
+        "failed", "parked",
+    },
     "flag_found": {"solved", "running", "failed"},
     "solved": set(),
     "completed": set(),
@@ -12,6 +18,7 @@ TRANSITIONS = {
     "infra_error": {"running", "stopped"},
     "failed": {"running", "stopped"},
     "stopped": {"running"},
+    "parked": {"running", "stopped"},
 }
 
 

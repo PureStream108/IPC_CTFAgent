@@ -29,6 +29,7 @@ ACTION_KINDS = (
     "bash",
     "install",
     "memory",
+    "memory_get",
     "tool_search",
     "list_tools",
     "get_tool",

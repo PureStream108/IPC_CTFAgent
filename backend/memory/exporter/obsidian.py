@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 """
 Export memory as an Obsidian Vault.
 
@@ -12,6 +10,9 @@ Layout:
       _index.md          (MOC with [[wiki links]])
 Each note carries YAML frontmatter and #tags so Obsidian's graph view works.
 """
+
+from __future__ import annotations
+
 
 from pathlib import Path
 

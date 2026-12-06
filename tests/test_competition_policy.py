@@ -133,46 +133,6 @@ def test_park_digest_writes_a_handoff_fact_and_metadata(monkeypatch):
     assert payload["source"] == "fallback"
 
 
-def test_park_measures_the_soft_deadline_from_the_current_attempt():
-    """A retried challenge must get a fresh window, not an instant re-park.
-
-    first_assigned_at anchors the platform deadline and is immutable, so the
-    scheduler used to measure every retry from the very first assignment: the
-    container was opened and closed again within a tick.
-    """
-
-    from backend.competition.policy import park_candidates
-
-    long_ago = NOW - timedelta(minutes=120)
-    retry_started = NOW - timedelta(minutes=2)
-    challenge = Challenge(
-        "c-01", "web", long_ago,
-        remote=True, members=("amber", "agate"),
-        state="solving", first_assigned_at=long_ago,
-        attempt_started_at=retry_started,
-    )
-    assert park_candidates([challenge], now=NOW, per_challenge_minutes=45) == []
-
-    stale = Challenge(
-        "c-02", "web", long_ago,
-        remote=True, members=("opal",),
-        state="solving", first_assigned_at=long_ago,
-        attempt_started_at=NOW - timedelta(minutes=46),
-    )
-    assert park_candidates([stale], now=NOW, per_challenge_minutes=45) == ["c-02"]
-
-
-def test_challenge_without_an_attempt_anchor_falls_back_to_the_first_assignment():
-    from backend.competition.policy import park_candidates
-
-    legacy = Challenge(
-        "c-03", "misc", NOW - timedelta(minutes=200),
-        remote=True, members=("jade",), state="solving",
-        first_assigned_at=NOW - timedelta(minutes=60),
-    )
-    assert park_candidates([legacy], now=NOW, per_challenge_minutes=45) == ["c-03"]
-
-
 def test_hint_is_bought_at_the_second_park_and_only_once(monkeypatch):
     """A parked challenge buys one hint, at the configured park, once."""
 
@@ -262,21 +222,20 @@ def test_hint_purchase_skips_when_the_window_is_almost_over():
     assert platform.calls == []
 
 
-def test_compaction_limit_ends_the_attempt(monkeypatch):
-    """A second compaction in one attempt hands the seat back.
-
-    f2-05 burned 204 calls because compaction rewrote the history and the same
-    Member kept walking the same dead end; the scheduler never saw a seat to
-    rotate because the session stayed alive.
-    """
-
-
+def _compact_runtime(**attrs):
     from backend.agent.runtime import AgentRuntime
-    from backend.agent.session import SessionNeedsRebuild
 
     runtime = AgentRuntime.__new__(AgentRuntime)
-    runtime.max_compactions = 1
-    runtime.compactions = 1
+    runtime.max_compactions = 0
+    runtime.max_compactions_per_turn = 3
+    runtime.compactions = 0
+    runtime.compactions_without_progress = 0
+    runtime.rotate_after_compactions_without_progress = 2
+    runtime._progress_since_last_compaction = False
+    runtime._turn_compactions = {}
+    runtime.rotation_requested = None
+    runtime._last_progress_reason = ""
+    runtime.progress_probe = None
     runtime._writer_epoch = lambda: "e1"
     append = []
     runtime._append = lambda key, kind, payload: append.append((kind, payload))
@@ -292,15 +251,72 @@ def test_compaction_limit_ends_the_attempt(monkeypatch):
         save_checkpoint=lambda *a, **k: None,
     )
     runtime._state_written_ratio = 0.0
+    for key, value in attrs.items():
+        setattr(runtime, key, value)
+    return runtime, append
 
-    try:
-        runtime._compact([{"role": "user", "content": "x"}], turn=3)
-    except SessionNeedsRebuild as exc:
-        assert exc.reason == "compaction_limit"
-    else:
-        raise AssertionError("the runtime kept compacting past its limit")
-    assert any(kind == "context_compacted" for kind, _ in append)
+
+def test_compaction_limit_requests_rotation_instead_of_raising():
+    """The old limit raised; now it asks the scheduler to rotate the seat."""
+    runtime, append = _compact_runtime(
+        max_compactions=1,
+        compactions=1,
+        compactions_without_progress=0,
+        _progress_since_last_compaction=False,
+    )
+
+    runtime._compact([{"role": "user", "content": "x"}], turn=3)
+
     assert runtime.compactions == 2
+    assert runtime.rotation_requested["reason"] == "max_compactions"
+    assert any(kind == "context_compacted" for kind, _ in append)
+    assert any(
+        kind == "status" and payload.get("status") == "compaction.rotation_requested"
+        for kind, payload in append
+    )
+
+
+def test_progress_resets_the_no_progress_counter():
+    """A fact/flag/artifact between compactions keeps the session alive."""
+    runtime, _append = _compact_runtime(
+        rotate_after_compactions_without_progress=2,
+        compactions_without_progress=1,
+        _progress_since_last_compaction=True,
+    )
+
+    runtime._compact([{"role": "user", "content": "x"}], turn=4)
+
+    assert runtime.compactions_without_progress == 0
+    assert runtime.rotation_requested is None
+
+
+def test_two_compactions_without_progress_request_rotation():
+    """The f2-05 dead end still gets a seat change, just not on the first pass."""
+    runtime, _append = _compact_runtime(
+        rotate_after_compactions_without_progress=2,
+        compactions_without_progress=1,
+        _progress_since_last_compaction=False,
+    )
+
+    runtime._compact([{"role": "user", "content": "x"}], turn=5)
+
+    assert runtime.compactions_without_progress == 2
+    assert runtime.rotation_requested["reason"] == "no_progress"
+
+
+def test_pending_rotation_returns_before_the_next_provider_call():
+    runtime, append = _compact_runtime()
+    runtime.rotation_requested = {"reason": "no_progress"}
+
+    result = runtime._rotation_result(7, "last")
+
+    assert result is not None
+    assert result.status == "rotate"
+    assert result.turns == 6
+    assert any(
+        kind == "status" and payload.get("status") == "session.rotation"
+        for kind, payload in append
+    )
 
 
 def test_state_handoff_still_fires_when_only_bytes_are_configured():
@@ -623,47 +639,6 @@ def test_boundaries():
     assert phase_for(start, None, None) == "sweep"
 
 
-def test_park_candidates_only_counts_work_that_holds_a_slot():
-    from backend.competition.policy import park_candidates
-
-    now = NOW + timedelta(minutes=60)
-    tasks = [
-        task("over", members=("amber",), state="solving",
-             first_assigned_at=NOW - timedelta(minutes=10)),
-        task("fresh", members=("agate",), state="solving",
-             first_assigned_at=now - timedelta(minutes=5)),
-        task("idle"),
-    ]
-    parked = park_candidates(tasks, now=now, per_challenge_minutes=45)
-    assert parked == ["over"]
-
-
-def test_park_never_outlives_the_platform_deadline():
-    from backend.competition.policy import park_candidates
-
-    now = NOW + timedelta(minutes=5)
-    tasks = [
-        task("expiring", members=("amber",), state="solving",
-             first_assigned_at=NOW - timedelta(hours=5),
-             deadline_at=NOW),
-    ]
-    assert park_candidates(tasks, now=now, per_challenge_minutes=45) == ["expiring"]
-
-
-
-def test_a_parked_challenge_is_not_parked_again_inside_its_backoff():
-    """Parking every tick would inflate attempts and never let it retry."""
-    from backend.competition.policy import park_candidates
-
-    now = NOW + timedelta(hours=1)
-    tasks = [
-        task("parked", members=("amber",), state="ready",
-             first_assigned_at=NOW - timedelta(hours=2),
-             retry_at=now + timedelta(minutes=5)),
-    ]
-    assert park_candidates(tasks, now=now, per_challenge_minutes=45) == []
-
-
 def test_fresh_work_is_never_scheduled_behind_parked_work():
     """A retried target waits until every untried target has had a seat."""
     tasks = [
@@ -688,34 +663,6 @@ def test_parked_work_is_served_in_park_order():
     assert [a.challenge_id for a in assignments] == [
         "parked-first", "parked-second", "parked-third",
     ]
-
-
-def test_park_backoff_starts_at_five_minutes_and_caps_at_forty():
-    from backend.competition.policy import park_backoff_minutes
-
-    assert [park_backoff_minutes(n) for n in range(1, 6)] == [5, 10, 20, 40, 40]
-    assert park_backoff_minutes(0) == 5
-    assert park_backoff_minutes(12) == 40
-
-
-def test_the_tail_opens_a_parked_challenge_inside_its_backoff():
-    """When only parked work is left and the window still fits it, wait no more."""
-    from backend.competition.policy import park_backoff_minutes
-
-    parked = task(
-        "parked", difficulty="easy", score=10.0, parked_rank=1,
-        retry_at=NOW + timedelta(minutes=park_backoff_minutes(1)),
-    )
-    opened = plan_assignments(
-        [parked], occupied_members=set(), remote_capacity=0, now=NOW,
-        local_capacity=1, remaining_seconds=3600,
-    )
-    assert [a.challenge_id for a in opened] == ["parked"]
-    still_waiting = plan_assignments(
-        [parked], occupied_members=set(), remote_capacity=0, now=NOW,
-        local_capacity=1, remaining_seconds=60,
-    )
-    assert still_waiting == []
 
 
 def test_the_tail_never_opens_while_a_fresh_challenge_exists():
@@ -782,3 +729,42 @@ def test_every_fresh_challenge_starts_before_a_parked_one_returns():
         local_capacity=0, remaining_seconds=3600,
     )
     assert [item.challenge_id for item in tail] == [parked_id]
+
+
+def test_a_full_local_queue_does_not_block_remote_dispatch():
+    """Local task capacity and the container quota are separate budgets.
+
+    A local backlog used to `break` out of the whole candidate loop, so a
+    remote challenge that still had a free container slot was never started
+    while idle remote capacity existed. Only local candidates may be skipped.
+    """
+
+    tasks = [
+        task("local", score=900.0),
+        task("remote", remote=True),
+    ]
+    assignments = plan_assignments(
+        tasks, occupied_members=set(), remote_capacity=1, now=NOW,
+        local_capacity=0,
+    )
+    assert [item.challenge_id for item in assignments] == ["remote"]
+
+
+def test_the_assault_window_only_opens_work_that_fits_the_time_left():
+    """Remaining time is seconds; the estimate is minutes.
+
+    Comparing seconds against minutes made every candidate look like it fit,
+    so a 60-minute hard target still won the last 30 minutes against an easy
+    one that could actually finish.
+    """
+
+    tasks = [
+        task("hard", difficulty="hard", score=900.0, remote=True),
+        task("easy", difficulty="easy", score=100.0, remote=True),
+    ]
+    assignments = plan_assignments(
+        tasks, occupied_members=set(), remote_capacity=1, now=NOW,
+        phase="assault", remaining_seconds=30 * 60,
+    )
+    assert [item.challenge_id for item in assignments] == ["easy"]
+

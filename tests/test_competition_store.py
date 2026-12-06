@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 import zmq
 from psycopg.errors import RaiseException
+from psycopg.types.json import Jsonb
 
 from backend.blackboard import graph_store
 from backend.competition.store import (
@@ -1181,6 +1182,58 @@ def test_handoff_moves_both_fences_so_the_new_member_can_write(store):
         assignment_id=moved["id"], owner=moved["lease_owner"], epoch=moved["epoch"],
     )
     [row["kind"] for row in store.events(moved["session_id"])]
+
+def test_a_helper_join_does_not_restart_the_attempt_clock(store):
+    """The attempt anchor belongs to the attempt, not to the newest seat.
+
+    Re-stamping attempt_started_at on every assign made an already-burning
+    attempt look freshly started whenever a helper joined. The timestamp no
+    longer drives a park, but it must still describe the real attempt window.
+    """
+
+    run = running(store, "attempt-clock")
+    challenge = ready(store, run, "attempt-clock")
+    store.assign(run["id"], challenge["id"], "amber", "clock-primary")
+    with store.db.connect() as connection:
+        first = connection.execute(
+            "SELECT attempt_started_at FROM competition_challenges WHERE id=%s",
+            (challenge["id"],),
+        ).fetchone()["attempt_started_at"]
+    store.assign(run["id"], challenge["id"], "agate", "clock-helper", role="helper")
+    with store.db.connect() as connection:
+        second = connection.execute(
+            "SELECT attempt_started_at FROM competition_challenges WHERE id=%s",
+            (challenge["id"],),
+        ).fetchone()["attempt_started_at"]
+    assert first is not None
+    assert second == first
+
+
+def test_a_seated_retry_clears_the_stale_park_cooldown(store):
+    """A challenge that came back early must be parkable when its round ends.
+
+    The old retry_at survived the reassignment, so a challenge that was
+    opened during its cooldown could fail the park check when its own soft
+    deadline expired and keep holding the seat.
+    """
+
+    run = running(store, "retry-clear")
+    challenge = ready(store, run, "retry-clear")
+    with store.db.connect() as connection:
+        connection.execute(
+            "UPDATE competition_challenges SET metadata=metadata || %s WHERE id=%s",
+            (Jsonb({"retry_at": "2999-01-01T00:00:00+00:00", "attempts": 1}),
+             challenge["id"]),
+        )
+    store.assign(run["id"], challenge["id"], "amber", "retry-primary")
+    with store.db.connect() as connection:
+        row = connection.execute(
+            "SELECT metadata, attempt_started_at FROM competition_challenges WHERE id=%s",
+            (challenge["id"],),
+        ).fetchone()
+    assert "retry_at" not in (row["metadata"] or {})
+    assert row["attempt_started_at"] is not None
+
 
 
 def test_reassignment_reuses_the_session_and_clears_the_park_rank(store):

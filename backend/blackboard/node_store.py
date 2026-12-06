@@ -89,3 +89,26 @@ def fact_exists(conn: Any, project_id: str, fact_id: str) -> bool:
         "SELECT 1 FROM facts WHERE id = %s AND project_id = %s", (fact_id, project_id)
     ).fetchone()
     return row is not None
+
+def fact_snapshot(conn: Any, project_id: str, limit: int) -> list[Fact]:
+    """Return the facts worth injecting on dispatch, ordered by fact id.
+
+    The snapshot is {origin, goal} plus the most recently written limit
+    facts.  The renderer applies truncation and its own ordering, so only the
+    columns the injection needs are read here.
+    """
+    limit = max(1, min(int(limit), 64))
+    recent = conn.execute(
+        "SELECT id, description FROM facts WHERE project_id = %s "
+        "ORDER BY created_at DESC, id DESC LIMIT %s",
+        (project_id, limit),
+    ).fetchall()
+    pinned = conn.execute(
+        "SELECT id, description FROM facts "
+        "WHERE project_id = %s AND id IN ('origin', 'goal')",
+        (project_id,),
+    ).fetchall()
+    merged: dict[str, Fact] = {}
+    for row in [*pinned, *recent]:
+        merged.setdefault(row["id"], Fact(id=row["id"], description=row["description"]))
+    return [merged[fact_id] for fact_id in sorted(merged)]

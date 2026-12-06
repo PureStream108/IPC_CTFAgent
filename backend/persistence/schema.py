@@ -1,5 +1,11 @@
 from __future__ import annotations
 
+from backend.agent.schema import AGENT_SCHEMA
+from backend.competition.control_schema import CONTROL_SCHEMA
+from backend.competition.schema import COMPETITION_SCHEMA
+from backend.competition.collaboration_schema import COLLABORATION_SCHEMA
+from backend.pentest.schema import PENTEST_SCHEMA
+
 SCHEMA_COMPATIBILITY_STATEMENTS = (
     "ALTER TABLE IF EXISTS projects ADD COLUMN IF NOT EXISTS external_id TEXT",
     "ALTER TABLE IF EXISTS projects ADD COLUMN IF NOT EXISTS category TEXT NOT NULL DEFAULT 'misc'",
@@ -368,11 +374,6 @@ SCHEMA_STATEMENTS = (
 )
 
 
-from backend.agent.schema import AGENT_SCHEMA
-from backend.competition.control_schema import CONTROL_SCHEMA
-from backend.competition.schema import COMPETITION_SCHEMA
-from backend.pentest.schema import PENTEST_SCHEMA
-
-SCHEMA_STATEMENTS = (*SCHEMA_STATEMENTS, *COMPETITION_SCHEMA, *AGENT_SCHEMA, *CONTROL_SCHEMA, *PENTEST_SCHEMA)
+SCHEMA_STATEMENTS = (*SCHEMA_STATEMENTS, *COMPETITION_SCHEMA, *AGENT_SCHEMA, *CONTROL_SCHEMA, *PENTEST_SCHEMA, *COLLABORATION_SCHEMA)
 
 SCHEMA_CONTRACT_STATEMENTS = (*SCHEMA_COMPATIBILITY_STATEMENTS, *SCHEMA_STATEMENTS)

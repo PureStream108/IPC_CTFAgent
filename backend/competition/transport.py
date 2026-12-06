@@ -26,7 +26,8 @@ class Envelope(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     protocol_version: Literal[1] = 1
-    run_id: str = Field(min_length=1, max_length=128)
+    run_id: str = Field(default="", max_length=128)
+    project_id: str | None = Field(default=None, max_length=128)
     challenge_id: str = Field(min_length=1, max_length=128)
     sender_member_id: str
     receiver_member_id: str
@@ -43,6 +44,10 @@ class Envelope(BaseModel):
 
     @model_validator(mode="after")
     def validate_time(self):
+        if self.run_id and self.project_id:
+            raise ValueError("message must use either a run scope or a project scope")
+        if not self.run_id and (not self.project_id or self.challenge_id != self.project_id):
+            raise ValueError("standalone messages require a project topic")
         if self.created_at.tzinfo is None or self.deadline_at.tzinfo is None:
             raise ValueError("message timestamps must be timezone aware")
         if self.deadline_at <= self.created_at:
@@ -67,6 +72,8 @@ def encode(value) -> bytes:
 
 
 def envelope_to_proto(message: Envelope) -> pair_pb2.Envelope:
+    if message.project_id is not None:
+        raise ValueError("project-scoped mail uses the durable asynchronous transport")
     payload = encode(message.payload)
     return pair_pb2.Envelope(
         protocol_version=message.protocol_version,

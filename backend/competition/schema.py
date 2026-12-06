@@ -1,4 +1,28 @@
 
+PLAN_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS competition_plans (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL REFERENCES competition_runs(id),
+        challenge_id TEXT NOT NULL REFERENCES competition_challenges(id),
+        seq INTEGER NOT NULL,
+        source TEXT NOT NULL CHECK(source IN ('member','policy','human')),
+        member TEXT,
+        diagnosis TEXT NOT NULL DEFAULT '',
+        directions JSONB NOT NULL DEFAULT '[]'::jsonb,
+        must_intents JSONB NOT NULL DEFAULT '[]'::jsonb,
+        ban_repeats JSONB NOT NULL DEFAULT '[]'::jsonb,
+        outcome TEXT NOT NULL DEFAULT 'pending'
+            CHECK(outcome IN ('pending','oracle','executed','ignored','empty')),
+        misses INTEGER NOT NULL DEFAULT 0,
+        retired_at TIMESTAMPTZ,
+        evidence JSONB NOT NULL DEFAULT '{}'::jsonb,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        UNIQUE(challenge_id,seq)
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_competition_plans_challenge ON competition_plans(challenge_id,seq DESC)",
+)
+
 COMPETITION_SCHEMA = (
     """CREATE TABLE IF NOT EXISTS workflow_challenges (
         workflow_id TEXT NOT NULL REFERENCES workflows(id),
@@ -30,6 +54,7 @@ COMPETITION_SCHEMA = (
         state TEXT NOT NULL DEFAULT 'discovered',
         metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
         first_assigned_at TIMESTAMPTZ,
+        first_seen_at TIMESTAMPTZ,
         deadline_at TIMESTAMPTZ,
         wrong_count INTEGER NOT NULL DEFAULT 0 CHECK (wrong_count >= 0),
         next_submission_at TIMESTAMPTZ,
@@ -78,6 +103,7 @@ COMPETITION_SCHEMA = (
         role TEXT NOT NULL CHECK (role IN ('primary','helper','wp')),
         position SMALLINT NOT NULL CHECK (position IN (1,2)),
         epoch BIGINT NOT NULL DEFAULT 1,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
         lease_owner TEXT NOT NULL,
         lease_expires_at TIMESTAMPTZ NOT NULL,
         wp_deadline_at TIMESTAMPTZ,
@@ -122,6 +148,8 @@ COMPETITION_SCHEMA = (
     "ALTER TABLE competition_questions ADD COLUMN IF NOT EXISTS workflow_id TEXT REFERENCES workflows(id)",
     "ALTER TABLE competition_questions ADD COLUMN IF NOT EXISTS secret_name TEXT",
     "ALTER TABLE competition_challenges ADD COLUMN IF NOT EXISTS attempt_started_at TIMESTAMPTZ",
+    "ALTER TABLE IF EXISTS competition_assignments ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now()",
+    "ALTER TABLE competition_challenges ADD COLUMN IF NOT EXISTS first_seen_at TIMESTAMPTZ",
     "ALTER TABLE competition_runs ADD COLUMN IF NOT EXISTS next_sync_at TIMESTAMPTZ NOT NULL DEFAULT now()",
     "ALTER TABLE competition_runs ADD COLUMN IF NOT EXISTS last_error TEXT",
     "ALTER TABLE competition_runs ADD COLUMN IF NOT EXISTS lease_owner TEXT",
@@ -209,3 +237,5 @@ COMPETITION_SCHEMA = (
     )""",
     "CREATE INDEX IF NOT EXISTS ix_competition_run_observations_run ON competition_run_observations(run_id,observation_id)",
 )
+
+COMPETITION_SCHEMA = (*COMPETITION_SCHEMA, *PLAN_SCHEMA)

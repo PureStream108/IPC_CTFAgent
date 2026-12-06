@@ -17,17 +17,6 @@ _DEFAULT_MINUTES = 30.0
 
 _HARD_WINDOW_FRACTION = 0.35
 
-PARK_BACKOFF_BASE_MINUTES = 5
-PARK_BACKOFF_MAX_MINUTES = 40
-
-
-def park_backoff_minutes(attempts: int) -> int:
-    """Cooldown after the n-th park: 5, 10, 20, 40 minutes, then 40."""
-
-    attempt = max(1, int(attempts))
-    return min(PARK_BACKOFF_BASE_MINUTES * (2 ** (attempt - 1)), PARK_BACKOFF_MAX_MINUTES)
-
-
 @dataclass(frozen=True)
 class Challenge:
     id: str
@@ -50,6 +39,12 @@ class Challenge:
     # retried ones the oldest park goes first.
     parked_rank: int = 0
     parked_at: datetime | None = None
+    # When the run first saw this challenge. Immutable: the aging clock, unlike
+    # ready_at (rewritten by every platform sync until 2026-11).
+    first_seen_at: datetime | None = None
+    idle_plans: int = 0
+    exhausted: bool = False
+    plan_owner: str | None = None
 
 
 @dataclass(frozen=True)
@@ -66,7 +61,41 @@ def expected_minutes(challenge: Challenge) -> float:
     return _EXPECTED_MINUTES.get((challenge.difficulty or "").strip().lower(), _DEFAULT_MINUTES)
 
 
-def value_density(challenge: Challenge, now: datetime, *, aging_per_hour: float = 0.05) -> float:
+def waited_minutes(challenge: Challenge, now: datetime) -> int:
+    """Minutes since the run first saw this challenge.
+
+    The starvation clock must come from an immutable source: ready_at used to be
+    rewritten by every platform sync, so this age stayed zero and the aging
+    bonus below never applied.
+    """
+
+    anchor = challenge.first_seen_at or challenge.ready_at
+    return max(0, int((now - anchor).total_seconds() // 60))
+
+
+def aging_multiplier(
+    challenge: Challenge,
+    now: datetime,
+    *,
+    aging_per_hour: float = 0.05,
+    max_multiplier: float = 0.0,
+) -> float:
+    """Priority bonus for time spent waiting, optionally capped."""
+
+    waited_hours = waited_minutes(challenge, now) / 60.0
+    factor = 1.0 + max(0.0, float(aging_per_hour)) * waited_hours
+    if max_multiplier and max_multiplier > 1.0:
+        factor = min(factor, float(max_multiplier))
+    return factor
+
+
+def value_density(
+    challenge: Challenge,
+    now: datetime,
+    *,
+    aging_per_hour: float = 0.05,
+    aging_max_multiplier: float = 0.0,
+) -> float:
     """Points per expected minute, with an aging bonus and an attempt penalty.
 
     This is the reason a 24-point-per-minute medium target outranks a
@@ -82,8 +111,9 @@ def value_density(challenge: Challenge, now: datetime, *, aging_per_hour: float 
     density = float(challenge.score) / expected_minutes(challenge)
     if challenge.attempts:
         density /= 1 + int(challenge.attempts)
-    waited_hours = max(0.0, (now - challenge.ready_at).total_seconds() / 3600)
-    return density * (1 + aging_per_hour * waited_hours)
+    return density * aging_multiplier(
+        challenge, now, aging_per_hour=aging_per_hour, max_multiplier=aging_max_multiplier
+    )
 
 
 _SWEEP_HARD_PENALTY = 0.1
@@ -95,8 +125,19 @@ def _is_sweepable(challenge: Challenge) -> bool:
     return (challenge.difficulty or "").strip().lower() != "hard"
 
 
-def _priority(challenge: Challenge, now: datetime, phase: str) -> float:
-    density = value_density(challenge, now)
+def _priority(
+    challenge: Challenge,
+    now: datetime,
+    phase: str,
+    *,
+    aging_per_hour: float = 0.05,
+    aging_max_multiplier: float = 0.0,
+) -> float:
+    density = value_density(
+        challenge, now,
+        aging_per_hour=aging_per_hour,
+        aging_max_multiplier=aging_max_multiplier,
+    )
     if phase != "assault" and not _is_sweepable(challenge):
         return density * _SWEEP_HARD_PENALTY
     return density
@@ -117,39 +158,17 @@ def phase_for(now: datetime, started_at: datetime | None, ends_at: datetime | No
     return "assault" if remaining <= threshold else "sweep"
 
 
-def park_candidates(
-    challenges: list[Challenge], *, now: datetime, per_challenge_minutes: float,
-) -> list[str]:
-    """Challenges that have held a slot past their soft deadline.
-
-    The platform deadline is five hours, which is longer than a whole run, so
-    on its own it never frees a slot.  The soft deadline is what turns one
-    slow target into a reclaimed slot the queue can reuse.
-    """
-
-    parked: list[str] = []
-    for challenge in challenges:
-        if challenge.state not in {"ready", "solving"} or not challenge.members:
-            continue
-        if challenge.retry_at is not None and challenge.retry_at > now:
-            continue
-        started = challenge.attempt_started_at or challenge.first_assigned_at
-        if started is None:
-            continue
-        soft = started + timedelta(minutes=per_challenge_minutes)
-        if challenge.deadline_at is not None and challenge.deadline_at < soft:
-            soft = challenge.deadline_at
-        if now >= soft:
-            parked.append(challenge.id)
-    return parked
-
-
 def plan_assignments(
     challenges: list[Challenge], *, occupied_members: set[str],
     remote_capacity: int, now: datetime, local_capacity: int = 10,
     available_members: Iterable[str] | None = None,
     phase: str = "sweep",
     remaining_seconds: float | None = None,
+    aging_fix: bool = False,
+    aging_per_hour: float = 0.05,
+    aging_max_multiplier: float = 0.0,
+    starvation_minutes: int = 0,
+    attempt_quota: int = 0,
 ) -> list[Assignment]:
     """Pure policy; the store rechecks leases and capacity when committing.
 
@@ -178,6 +197,7 @@ def plan_assignments(
     ready_now = [
         c for c in challenges
         if c.state in {"ready", "solving"}
+        and not c.exhausted
         and (c.deadline_at is None or c.deadline_at > now)
     ]
     eligible = [c for c in ready_now if c.retry_at is None or c.retry_at <= now]
@@ -201,31 +221,93 @@ def plan_assignments(
     if phase == "assault" and remaining_seconds is not None:
         fitting = [
             c for c in candidates
-            if remaining_seconds >= expected_minutes(c) * 1.5
+            if remaining_seconds >= expected_minutes(c) * 1.5 * 60.0
         ]
         if fitting:
             candidates = fitting
-    candidates.sort(key=lambda c: (
-        c.parked_rank,
-        -_priority(c, now, phase),
-        c.attempts,
-        -(c.solve_count if c.solve_count is not None else -1),
-        0 if c.remote else 1,
-        c.parked_at or c.ready_at,
-        c.id,
-    ))
+    if aging_fix:
+        def _key(c: Challenge) -> tuple:
+            """Cooling -> starvation -> value -> tie-breakers.
+
+            Two behaviours are deliberate: a challenge whose retry is not due
+            yet sorts last, and one that has waited past the starvation gate
+            outranks every fresh target regardless of score. That gate is what
+            parked_rank used to prevent -- as the first sort key it pushed every
+            retried challenge behind every fresh one for the whole window.
+            """
+
+            waited = waited_minutes(c, now)
+            starving = bool(starvation_minutes) and waited >= starvation_minutes
+            # The quota floor covers parked work: a challenge that has already
+            # been tried and is still under its quota outranks fresh work, so a
+            # retry is guaranteed to happen instead of losing to a new arrival
+            # every tick.
+            retried = c.parked_at is not None or bool(c.parked_rank) or bool(c.attempts)
+            if attempt_quota and retried:
+                # 0: retry still owed, 2: quota spent, 1: fresh work sits between
+                quota_tier = 0 if int(c.attempts) < attempt_quota else 2
+            else:
+                quota_tier = 1
+            return (
+                0 if (c.retry_at is None or c.retry_at <= now) else 1,
+                0 if starving else 1,
+                quota_tier,
+                0.0 if starving else -_priority(
+                    c, now, phase,
+                    aging_per_hour=aging_per_hour,
+                    aging_max_multiplier=aging_max_multiplier,
+                ),
+                c.attempts,
+                -(c.solve_count if c.solve_count is not None else -1),
+                0 if c.remote else 1,
+                c.parked_at or c.ready_at,
+                c.id,
+            )
+
+        candidates.sort(key=_key)
+    else:
+        candidates.sort(key=lambda c: (
+            c.parked_rank,
+            -_priority(c, now, phase),
+            c.attempts,
+            -(c.solve_count if c.solve_count is not None else -1),
+            0 if c.remote else 1,
+            c.parked_at or c.ready_at,
+            c.id,
+        ))
     result: list[Assignment] = []
     assigned: set[str] = set()
+    reserved_owners: dict[str, str] = {}
+    for candidate in candidates:
+        has_capacity = available_remote > 0 if candidate.remote else available_local > 0
+        if candidate.plan_owner in free and has_capacity:
+            reserved_owners.setdefault(candidate.plan_owner, candidate.id)
     for challenge in candidates:
         if not free:
             break
         needs_instance = challenge.remote and not challenge.instance_ready
         if challenge.remote:
             if available_remote <= 0:
+                if reserved_owners.get(challenge.plan_owner) == challenge.id:
+                    reserved_owners.pop(challenge.plan_owner, None)
                 continue
         elif available_local <= 0:
-            break
-        result.append(Assignment(free.pop(0), challenge.id, "primary", needs_instance))
+            # A full local task queue says nothing about the remote container
+            # quota: stop only local candidates and keep scanning, otherwise a
+            # local backlog silently blocks every remote challenge that could
+            # still start.
+            continue
+        owner = challenge.plan_owner
+        if owner in free and reserved_owners.get(owner) == challenge.id:
+            member = owner
+        else:
+            alternatives = [m for m in free if m not in reserved_owners]
+            if not alternatives:
+                continue
+            member = alternatives[0]
+        free.remove(member)
+        reserved_owners.pop(member, None)
+        result.append(Assignment(member, challenge.id, "primary", needs_instance))
         assigned.add(challenge.id)
         if challenge.remote:
             available_remote -= 1

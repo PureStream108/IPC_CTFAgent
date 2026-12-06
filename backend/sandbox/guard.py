@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 """One decision point for every command that would enter a task container.
 
 Before this module the host-path rule was inlined at three call sites
@@ -27,6 +25,9 @@ Install validation lives here too, because it is the same question - "is this
 command allowed" - and the copy in base_member was the third definition of the
 package-name regex.
 """
+
+from __future__ import annotations
+
 
 import os
 import re

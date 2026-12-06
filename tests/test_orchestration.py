@@ -193,7 +193,7 @@ def test_running_project_recovery_preserves_state_and_releases_failed_capacity(s
         assert pid not in orch._project_leases
 
 
-@pytest.mark.parametrize("status", ["running", "flag_found", "solved"])
+@pytest.mark.parametrize("status", ["running", "flag_found", "solved", "parked"])
 def test_startup_failure_fences_workers_but_preserves_flag_state(state, status):
     from backend.core.orchestrator import Orchestrator
     from backend.sandbox.errors import SandboxStartupError
@@ -1220,3 +1220,74 @@ def test_run_member_closes_member_resources_when_the_task_finishes(state):
 
     assert result is not None and result.status == "done"
     assert stopped == [True]
+
+def _stub_project_start(orch, monkeypatch, *, seats, dispatched, preferred="amber"):
+    orch.state.competition_engine_owner = "seat-test-coordinator"
+    monkeypatch.setattr(orch, "_competition_project", lambda project_id: True)
+    monkeypatch.setattr(orch, "_competition_members", lambda project_id: set(seats))
+    monkeypatch.setattr(orch, "_competition_preferred_member", lambda project_id: preferred)
+    monkeypatch.setattr(
+        orch, "_dispatch_project",
+        lambda project_id: dispatched.append(project_id) or len(dispatched),
+    )
+    monkeypatch.setattr(orch.resources, "acquire_coordinated_task", lambda _pid: True)
+    monkeypatch.setattr(orch.resources, "preflight_project", lambda *args, **kwargs: None)
+    monkeypatch.setattr(orch, "_ensure_curator", lambda _pid: None)
+    monkeypatch.setattr(orch.projects, "start_challenge_env", lambda _pid: None)
+
+
+def test_project_start_dispatches_the_seated_contract_instead_of_a_bootstrap(state, monkeypatch):
+    """A seated challenge must run the intent it owns, not a fresh bootstrap."""
+
+    from backend.core.orchestrator import Orchestrator
+
+    pid = _make_project(state)
+    with state.db.connect() as connection:
+        graph_store.set_status(connection, pid, "created")
+    orch = Orchestrator(state, max_workers=1)
+    state.orchestrator = orch
+    dispatched: list[str] = []
+    _stub_project_start(orch, monkeypatch, seats={"amber", "agate"}, dispatched=dispatched)
+    bootstraps: list[str] = []
+    monkeypatch.setattr(
+        orch.diamond, "assign_initial",
+        lambda *args, **kwargs: bootstraps.append("bootstrap"),
+    )
+    launched: list[tuple] = []
+    monkeypatch.setattr(
+        orch, "_launch_member",
+        lambda *args, **kwargs: launched.append(args) or True,
+    )
+
+    orch.start_project(pid)
+
+    assert dispatched == [pid], orch.runtime_status(pid)
+    assert bootstraps == []
+    assert launched == []
+    assert orch.runtime_status(pid)["phase"] == "ready"
+
+
+def test_a_seat_conflict_is_not_reported_as_missing_member_config(state, monkeypatch):
+    """A Member that is busy elsewhere is a seat conflict, not bad config."""
+
+    from backend.core.orchestrator import Orchestrator
+
+    pid = _make_project(state)
+    with state.db.connect() as connection:
+        graph_store.set_status(connection, pid, "created")
+    orch = Orchestrator(state, max_workers=1)
+    state.orchestrator = orch
+    dispatched: list[str] = []
+    _stub_project_start(orch, monkeypatch, seats={"amber"}, dispatched=dispatched)
+    monkeypatch.setattr(orch, "_dispatch_project", lambda project_id: 0)
+    monkeypatch.setattr(
+        orch, "_global_active_members_locked", lambda: {"amber"},
+    )
+
+    with pytest.raises(RuntimeError, match="seat conflict"):
+        orch.start_project(pid)
+
+    with state.db.connect() as connection:
+        row = graph_store.get_project_row(connection, pid)
+    assert row["status"] == "failed"
+

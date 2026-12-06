@@ -31,12 +31,12 @@ HOSTED_DEFAULTS = {
     # 0 disables the local guard: the platform task window is authoritative.
     "duration_minutes": 0,
     "remote_concurrency": 3,
-    "per_challenge_minutes": 45,
     "poll_seconds": 20,
     "writeups": False,
     "allow_hints": True,
     "hint_at_attempt": 2,
-    "max_compactions": 1,
+    "max_compactions": 0,
+    "rotate_after_compactions_without_progress": 2,
     "park_digest": True,
 }
 

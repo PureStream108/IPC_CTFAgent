@@ -6,7 +6,13 @@ import sys
 from pathlib import Path
 
 GROUPS = {
-    "agent-core": ("backend/agent/", "backend/members/base_member.py", "backend/core/orchestrator.py"),
+    "agent-core": (
+        "backend/agent/",
+        "backend/members/base_member.py",
+        "backend/members/execution/",
+        "backend/core/orchestrator.py",
+        "backend/core/orchestration/",
+    ),
     "competition": ("backend/competition/",),
 }
 FLOOR = 80.0

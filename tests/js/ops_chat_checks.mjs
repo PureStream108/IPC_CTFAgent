@@ -1,33 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-const root = process.argv[2] || process.cwd();
-const html = fs
-  .readFileSync(path.join(root, 'frontend/index.html'), 'utf8')
-  .split('\r\n')
-  .join('\n');
+import { loadApp } from './load-app.mjs';
 
-function extract(signature) {
-  const marker = '\n      ' + signature + '{';
-  const start = html.indexOf(marker);
-  if (start < 0) throw new Error('could not find ' + signature);
-  const bodyStart = start + marker.length;
-  const multiLine = html.indexOf('\n      },', bodyStart);
-  const lineEnd = html.indexOf('\n', bodyStart);
-  const oneLine = html.lastIndexOf('},', lineEnd);
-  const end = oneLine > bodyStart ? oneLine : multiLine;
-  if (end < 0) throw new Error('could not find the end of ' + signature);
-  return html.slice(bodyStart, end);
-}
+const root = process.argv[2] || process.cwd();
 
 function check(condition, message) {
   if (!condition) throw new Error(message);
 }
 
 
-const renderMarkdown = new Function(
-  'text', 'marked', 'DOMPurify', extract('renderMarkdown(text)')
-);
+const { renderMarkdown } = loadApp(root);
 
 new Function(fs.readFileSync(path.join(root, 'frontend/vendor/marked.min.js'), 'utf8'))
   .call(globalThis);
@@ -35,7 +18,7 @@ const marked = globalThis.marked;
 check(marked && typeof marked.parse === 'function', 'vendored marked exposes no parse()');
 
 let sanitizerConfig = null;
-const DOMPurify = {
+globalThis.DOMPurify = {
   sanitize(dirty, config) {
     sanitizerConfig = config;
     return dirty;
@@ -47,7 +30,7 @@ const markdownSource = [
   '| x | y |', '|---|---|', '| 1 | 2 |', '',
   '```python', 'print(1)', '```', '', '[l](https://e.invalid)',
 ].join('\n');
-const rendered = renderMarkdown(markdownSource, marked, DOMPurify);
+const rendered = renderMarkdown(markdownSource);
 for (const needle of ['<h1', '<strong>', '<code>', '<ul>', '<table>', '<pre>', 'href="https://e.invalid"']) {
   check(rendered.includes(needle), 'markdown output is missing ' + needle);
 }
@@ -58,15 +41,17 @@ for (const tag of ['script', 'iframe', 'object', 'embed', 'form', 'input']) {
 check(sanitizerConfig.ALLOW_DATA_ATTR === false, 'data attributes are still allowed');
 check(sanitizerConfig.FORBID_ATTR.includes('style'), 'the style attribute is not forbidden');
 for (const empty of ['', null, undefined]) {
-  check(renderMarkdown(empty, marked, DOMPurify) === '', 'empty input produced markup');
+  check(renderMarkdown(empty) === '', 'empty input produced markup');
 }
-const fallback = renderMarkdown('**b** <script>x</script>', undefined, undefined);
+delete globalThis.DOMPurify;
+const fallback = renderMarkdown('**b** <script>x</script>');
 check(!fallback.includes('<script>'), 'the fallback path did not escape html');
 check(fallback.includes('&lt;script&gt;'), 'the fallback path lost the escaped text');
 
 
 const started = [];
 const app = {
+  ...loadApp(root),
   opsInput: '',
   opsAttachments: [],
   opsBusy: false,
@@ -84,16 +69,6 @@ const app = {
     this.opsStreaming = true;
   },
 };
-for (const [name, signature] of [
-  ['sendOpsMessage', 'async sendOpsMessage()'],
-  ['drainOpsNextCalls', 'async drainOpsNextCalls()'],
-]) {
-  app[name] = new Function('return async function(){' + extract(signature) + '};')().bind(app);
-}
-app.removeOpsNextCall = new Function(
-  'id', extract('removeOpsNextCall(id)')
-).bind(app);
-
 app.opsInput = 'first';
 await app.sendOpsMessage();
 check(started.join() === 'first', 'the first message did not start: ' + started);
@@ -143,28 +118,7 @@ check(
 check(app.opsNextCalls.length === 0, '/compact was queued instead of running on its own');
 
 
-const pentestFactory = new Function(fs.readFileSync(path.join(root, 'frontend/pentest.js'), 'utf8') + '\nreturn pentestWorkspace;')();
-const sidebar = {
-  ...pentestFactory(),
-  projectStatusFilter: [],
-  competitionFilterId: "",
-  competitions: [],
-  projects: [],
-  projectStatusGroups: new Function(
-    'return ' + html.match(/projectStatusGroups: (\[[\s\S]*?\]),/)[1]
-  )(),
-};
-for (const [name, signature] of [
-  ['projectStatusGroup', 'projectStatusGroup(status)'],
-  ['projectStatusRank', 'projectStatusRank(status)'],
-  ['projectStatusGroupCount', 'projectStatusGroupCount(key)'],
-  ['toggleProjectStatusFilter', 'toggleProjectStatusFilter(key)'],
-  ['competitionProjects', 'competitionProjects()'],
-  ['filteredProjects', 'filteredProjects()'],
-]) {
-  const argument = signature.slice(signature.indexOf('(') + 1, signature.lastIndexOf(')'));
-  sidebar[name] = new Function(argument, extract(signature)).bind(sidebar);
-}
+const sidebar = loadApp(root);
 
 const groupKeys = sidebar.projectStatusGroups.map((group) => group.key);
 check(groupKeys.join() === 'solved,running,created,stopped', 'unexpected groups: ' + groupKeys);
@@ -222,13 +176,7 @@ check(sidebar.filteredProjects().map(p=>p.id).join() === 'pentest-1', 'Pentest w
 check(sidebar.projectStatusGroupCount('solved') === 1, 'completed pentest not counted');
 // The log catalog is metadata-first: counts come from the summary payload and
 // the legacy entries shape is still understood.
-const logHelpers = {
-  logKinds() { return ["project_log", "llm_log", "tool_log", "memory_log"]; },
-};
-logHelpers.logKindCount = new Function('item', 'kind', extract('logKindCount(item, kind)'));
-logHelpers.logEntryCount = new Function('item', extract('logEntryCount(item)')).bind(logHelpers);
-logHelpers.defaultLogKind = new Function('item', extract('defaultLogKind(item)')).bind(logHelpers);
-logHelpers.logCompetitionChoices = new Function(extract('logCompetitionChoices()')).bind(logHelpers);
+const logHelpers = loadApp(root);
 
 const summaryItem = {
   entry_count: 7,

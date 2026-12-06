@@ -1,6 +1,6 @@
 <h1 align="center">IPC_Agent V1 —— Adapt to Everything</h1>
 
-<p align="center"><img src="frontend/ipc.png" alt="IPC CTF Agent" width="140" /></p>
+<p align="center"><img src="image/obit.png" alt="IPC CTF Agent"/></p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL_v3-blue.svg?logo=gnu&logoColor=white" alt="License: AGPL v3" /></a>
@@ -139,7 +139,7 @@ Diamond 在 CTF 里退到题内：补 Intent、生成 WP；
 
 ### CTF 流程
 
-![CTF 流程：从构建任务、确认 Workflow、创建 CompetitionRun 和派席解题，到平台判题、多 Flag 续解、软截止 park 与 solved](image/readme/ctf-flow.gif)
+![CTF 流程：从构建任务、确认 Workflow、创建 CompetitionRun 和派席解题，到平台判题、多 Flag 续解与 solved](image/readme/ctf-flow.gif)
 
 ### Pentest 流程
 

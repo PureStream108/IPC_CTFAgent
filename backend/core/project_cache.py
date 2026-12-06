@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 """Small bounded caches for read paths that must survive brief DB outages.
 
 The API keeps the last successful payload for a few read endpoints so an
@@ -11,6 +9,9 @@ the same behaviour with a hard size limit and explicit invalidation.
 Use it through ``project_detail_cache`` / ``project_list_cache`` so that
 DELETE and archive paths invalidate by project id.
 """
+
+from __future__ import annotations
+
 
 import os
 import threading

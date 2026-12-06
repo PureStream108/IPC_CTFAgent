@@ -96,6 +96,41 @@ def runtime(writer, adapter, executor=None, **kwargs):
     )
 
 
+def test_run_returns_rotate_before_calling_the_provider_after_compaction_limit():
+    """A compaction at the limit must hand the seat back, not burn a turn."""
+    writer = MemoryWriter()
+    adapter = Adapter([Turn([{"role": "assistant", "content": "unused"}], [], "unused")])
+
+    result = runtime(
+        writer,
+        adapter,
+        Executor(),
+        max_compactions=1,
+        context_bytes=16384,
+    ).run("x" * 20000)
+
+    assert result.status == "rotate"
+    assert adapter.seen == []
+    assert writer.checkpoints[-1]["status"] == "rotated"
+    assert any(item["kind"] == "context_compacted" for item in writer.items)
+    assert any(
+        item["kind"] == "status" and item["payload"].get("status") == "session.rotation"
+        for item in writer.items
+    )
+
+
+def test_publication_counts_as_progress_but_a_repeated_artifact_does_not():
+    writer = MemoryWriter()
+    subject = runtime(writer, Adapter([Turn([], [], "")]), Executor())
+
+    assert subject._tool_progress("publish_fact", {}, {"graph_action": "fact"}) is True
+    assert subject._tool_progress("bash", {}, {"ok": True}) is False
+
+    artifact = {"process": {"artifacts": {"stdout": {"path": "/tmp/a", "sha256": "h1"}}}}
+    assert subject._tool_progress("bash", {}, artifact) is True
+    assert subject._tool_progress("bash", {}, artifact) is False
+
+
 def test_native_messages_and_tool_results_are_persisted_in_order():
     writer = MemoryWriter()
     executor = Executor()
@@ -269,7 +304,12 @@ def test_restored_history_does_not_re_add_the_bootstrap_prompt():
 
     initial = [item for item in writer.items if item["event_key"] == "session:user:initial"]
     assert len(initial) == 1
-    assert any(item["event_key"] == "provider:2" for item in writer.items)
+    # provider events are content-addressed: prefix:epoch:turn:digest
+    assert any(
+        item["event_key"].startswith("provider:")
+        and ":2:" in item["event_key"]
+        for item in writer.items
+    )
 
 
 def test_a_compaction_summary_leads_the_rebuilt_projection():

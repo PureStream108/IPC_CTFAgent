@@ -439,7 +439,12 @@ def test_session_runner_restores_history_without_readding_initial_prompt():
     second.run()
     initial = [item for item in store.items if item["event_key"] == "session:user:initial"]
     assert len(initial) == 1
-    assert any(item["event_key"] == "provider:2" for item in store.items)
+    # provider events are content-addressed: prefix:epoch:turn:digest
+    assert any(
+        item["event_key"].startswith("provider:")
+        and ":2:" in item["event_key"]
+        for item in store.items
+    )
 
 
 def test_session_runner_marks_interrupted_side_effect_unknown_after_restart():
@@ -1307,7 +1312,7 @@ def test_base_member_dispatches_each_split_tool_by_name():
                 Turn(
                     [{"role": "assistant", "tool_calls": [{"id": "r1"}, {"id": "r2"}]}],
                     [
-                        ToolCall("r1", "memory_search", {"query": "sqli"}),
+                            ToolCall("r1", "get_tool", {"name": "nmap"}),
                         ToolCall("r2", "tool_search", {"query": "pyjail"}),
                     ],
                     "reads",
@@ -1377,8 +1382,9 @@ def test_base_member_dispatches_each_split_tool_by_name():
 
     assert result.status == "done"
     assert "member_action" not in stream.seen_tools
-    assert {"bash", "memory_search", "give_up"}.issubset(set(stream.seen_tools))
-    assert set(dispatched[:2]) == {"memory", "tool_search"}
+    assert {"bash", "get_tool", "give_up"}.issubset(set(stream.seen_tools))
+    assert "memory_search" not in stream.seen_tools
+    assert set(dispatched[:2]) == {"get_tool", "tool_search"}
     assert dispatched[2:] == ["bash", "done"]
     results = [
         item["payload"]["id"] for item in deps.competition_store.items

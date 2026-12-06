@@ -102,7 +102,6 @@ def test_each_tool_payload_builds_a_valid_member_action():
         "job_wait": {"job_id": "j1", "timeout": 1},
         "bash": {"command": "id"},
         "install": {"packages": ["jq"]},
-        "memory_search": {"query": "sqli"},
         "tool_search": {"query": "pyjail"},
         "list_tools": {},
         "get_tool": {"name": "nmap"},
@@ -152,7 +151,7 @@ def test_mcp_tool_keeps_its_own_args_object():
 def test_side_effecting_tools_are_never_parallel_safe():
     for name in ("bash", "install", "mcp_tool", "job_start", "job_cancel"):
         assert is_parallel_safe(name) is False, name
-    for name in ("memory_search", "tool_search", "job_status", "job_logs", "skill_read"):
+    for name in ("memory_search", "memory_get", "tool_search", "job_status", "job_logs", "skill_read"):
         assert is_parallel_safe(name) is True, name
     for name in ("submit_flag", "conclude", "give_up"):
         assert is_terminal(name) is True, name
