@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 """S2: a sandbox exec must never run on the event loop.
 
 TaskSandbox.exec and exec_bounded end in Container.exec_run, a blocking HTTP
@@ -10,6 +8,9 @@ Member's model stream. These tests pin the thread hop that fixes it.
 The blocking work is faked rather than executed, so the test measures scheduling
 and not Docker.
 """
+
+from __future__ import annotations
+
 
 import asyncio
 import itertools

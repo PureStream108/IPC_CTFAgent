@@ -10,7 +10,7 @@ import time
 import uuid
 from contextlib import suppress
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Protocol
 
 from backend.sandbox.output import (
@@ -389,8 +389,21 @@ class LocalSandbox:
         return handle.url
 
     def _safe_path(self, rel_path: str) -> Path:
-        p = (self.workspace / rel_path).resolve()
         ws = self.workspace.resolve()
+        text = str(rel_path or "")
+        # A Member (and every bash artifact hint) names files with the path it
+        # sees inside the task container: /workspace/... . The local backend has
+        # no such mount, so that prefix is this sandbox's workspace root.
+        # Without the mapping artifact_read rejected exactly the path the hint
+        # recommended.
+        posix = PurePosixPath(text.replace("\\", "/"))
+        if posix.parts[:2] == ("/", "workspace"):
+            candidate = ws.joinpath(*posix.parts[2:])
+        else:
+            candidate = Path(text)
+            if not candidate.is_absolute():
+                candidate = ws / candidate
+        p = candidate.resolve()
         if os.path.commonpath([str(p), str(ws)]) != str(ws):
             raise ValueError(f"path escapes workspace: {rel_path}")
         return p

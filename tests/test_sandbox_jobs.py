@@ -2,8 +2,12 @@ from __future__ import annotations
 
 import os
 import shutil
+import shlex
+import signal
 import subprocess
+import tempfile
 import time
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -34,6 +38,15 @@ def find_bash() -> str | None:
 BASH = find_bash()
 pytestmark = pytest.mark.skipif(BASH is None, reason="requires a POSIX bash")
 
+# These two exercise the container's kernel contracts: /proc/<pid>/stat for
+# pid-reuse detection and negative-PID process groups for cancellation. Git
+# Bash on Windows has neither (the product uses taskkill there instead), so
+# running them through it would test the emulation, not the script.
+POSIX_KERNEL = pytest.mark.skipif(
+    os.name == "nt",
+    reason="container job scripts need /proc and POSIX process groups",
+)
+
 
 def posix(path: Path) -> str:
     """Render a local path the way the shell under test sees it.
@@ -50,11 +63,50 @@ def posix(path: Path) -> str:
 
 
 def run(script: str, cwd: Path) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        [BASH, "-lc", script], cwd=str(cwd), capture_output=True, text=True,
-        encoding="utf-8", errors="replace",
-        timeout=60, check=False,
-    )
+    """Run a wrapper script and always reap the whole process tree.
+
+    The wrappers start background work that inherits the shell's stdio. A
+    plain subprocess.run(timeout=...) kills only the direct bash and then
+    blocks in its second communicate() while the surviving subshell holds the
+    pipes open (reproduced on Git Bash for the cancel test). Writing to files
+    and killing the tree on expiry keeps this helper bounded.
+    """
+
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        proc = subprocess.Popen(
+            [BASH, "-lc", script], cwd=str(cwd),
+            stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+            start_new_session=os.name != "nt",
+            creationflags=(
+                subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+            ),
+        )
+        timed_out = False
+        try:
+            proc.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _kill_tree(proc)
+        out.seek(0)
+        err.seek(0)
+        stdout = out.read().decode("utf-8", "replace")
+        stderr = err.read().decode("utf-8", "replace")
+    if timed_out:
+        stderr += chr(10) + "[wrapper timed out after 60s]"
+    return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
+
+
+def _kill_tree(proc: subprocess.Popen) -> None:
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+            capture_output=True, check=False,
+        )
+    else:
+        with suppress(ProcessLookupError):
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    with suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=10)
 
 
 def launch(directory: Path, command: str, cwd: Path) -> subprocess.CompletedProcess:
@@ -133,11 +185,12 @@ def test_a_vanished_process_without_a_status_file_reads_as_lost(tmp_path):
     assert state["exit_code"] is None
 
 
+@POSIX_KERNEL
 def test_cancel_kills_the_whole_process_group(tmp_path):
     directory = tmp_path / "job"
     child_marker = tmp_path / "child-alive"
     command = (
-        f"( while true; do touch {posix(child_marker)}; sleep 1; done ) & "
+        f"( while true; do touch {shlex.quote(posix(child_marker))}; sleep 1; done ) & "
         "wait"
     )
     launch(directory, command, tmp_path)
@@ -167,6 +220,7 @@ def test_probe_parsing_distinguishes_the_three_states():
     assert signalled["exit_code"] == -9
 
 
+@POSIX_KERNEL
 def test_a_recycled_pid_is_not_mistaken_for_the_original_job(tmp_path):
     """A container restart resets pids, so pid alone is not identity.
 
