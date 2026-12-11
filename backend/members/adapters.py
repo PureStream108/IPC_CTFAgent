@@ -117,6 +117,7 @@ class ProviderError(RuntimeError):
     """A classified failure while calling an LLM provider."""
 
     retryable = False
+    billing = False
 
     def __init__(
         self,
@@ -146,16 +147,92 @@ class NonRetryableProviderError(ProviderError):
     retryable = False
 
 
+class ProviderBillingError(NonRetryableProviderError):
+    """The provider refused the request: the account has no usable balance/quota."""
+
+    billing = True
+
+
 _PROVIDER_MAX_ATTEMPTS = 3
 _PROVIDER_BACKOFF_BASE_SECONDS = 0.5
 _PROVIDER_BACKOFF_CAP_SECONDS = 4.0
 _PROVIDER_RETRY_AFTER_CAP_SECONDS = 30.0
+
+_TRUNCATION_FINISH_REASONS = frozenset({"length", "max_tokens", "max_output_tokens"})
+# When the caller sets no explicit budget the provider applies its own small
+# default (DeepSeek: 4096 output tokens), so a truncated answer is retried once
+# with an explicit, larger cap before falling back to a continuation pass.
+_TRUNCATION_BUMP_TOKENS = 8192
+_CONTINUATION_PROMPT = (
+    "Your previous answer was cut off at the provider output limit. "
+    "Continue exactly where you stopped, with no repetition and no commentary."
+)
+
+_BILLING_COOLDOWN_SECONDS = 1800.0
+_BILLING_BODY_MARKERS = (
+    "insufficient balance",
+    "insufficient_balance",
+    "insufficientbalance",
+    "out of credit",
+    "credit balance",
+    "quota exhausted",
+    "余额不足",
+)
+# key -> time.monotonic() of the last billing refusal; while an entry is
+# younger than the cooldown the adapter fails fast instead of hammering an
+# exhausted account.
+_BILLING_TRIPS: dict[tuple[str, str, str], float] = {}
+
+
+def _billing_circuit_key(provider: str, base_url: str, api_key: str) -> tuple[str, str, str]:
+    return (provider, base_url.rstrip("/").lower(), api_key[-6:] if api_key else "")
+
+
+def _billing_circuit_open(provider: str, base_url: str, api_key: str) -> float | None:
+    """Seconds left on the billing cooldown for this key, or None when clear."""
+    key = _billing_circuit_key(provider, base_url, api_key)
+    tripped = _BILLING_TRIPS.get(key)
+    if tripped is None:
+        return None
+    remaining = _BILLING_COOLDOWN_SECONDS - (time.monotonic() - tripped)
+    if remaining <= 0:
+        _BILLING_TRIPS.pop(key, None)
+        return None
+    return remaining
+
+
+def _trip_billing_circuit(provider: str, base_url: str, api_key: str) -> None:
+    _BILLING_TRIPS[_billing_circuit_key(provider, base_url, api_key)] = time.monotonic()
+
+
+def reset_billing_circuits() -> None:
+    """Clear every billing circuit; used by tests and operator tooling."""
+    _BILLING_TRIPS.clear()
 
 
 class BaseAdapter:
     def __init__(self, config: LLMConfig, name: str = "agent"):
         self.config = config
         self.name = name
+        self._active_key = ""
+
+    def _key_candidates(self) -> list[str]:
+        """Failover order: the key that last worked first, then the rest."""
+        pool = self.config.key_pool()
+        if not pool:
+            return [self.config.api_key]
+        if self._active_key in pool:
+            return [self._active_key, *[key for key in pool if key != self._active_key]]
+        return pool
+
+    def _billing_circuit_error(self, key: str, remaining: float) -> ProviderBillingError:
+        tail = key[-6:] if key else "?"
+        return ProviderBillingError(
+            f"{self.config.api_format} key …{tail} is paused after an insufficient-balance "
+            f"response; retry in {int(remaining)}s or rotate the key",
+            provider=self.config.api_format,
+            status_code=402,
+        )
 
     def health(self) -> dict:
         raise NotImplementedError
@@ -308,7 +385,7 @@ class OpenAICompatibleAdapter(BaseAdapter):
 
     def _headers(self) -> dict[str, str]:
         headers = {
-            "Authorization": f"Bearer {self.config.api_key}",
+            "Authorization": f"Bearer {self._active_key or self.config.api_key}",
             "Content-Type": "application/json",
         }
         headers.update(opencode_provider_headers(self.config.base_url, self._provider_session))
@@ -393,6 +470,7 @@ class OpenAICompatibleAdapter(BaseAdapter):
                 "error": _http_error_summary(exc),
                 "format": self.config.api_format,
                 "retryable": exc.retryable,
+                "billing": exc.billing,
             }
         except Exception as exc:
             _recovery_logger.debug('Error handled in health', exc_info=True)
@@ -533,6 +611,100 @@ class OpenAICompatibleAdapter(BaseAdapter):
         request_messages = list(messages)
         if system_prompt:
             request_messages.insert(0, {"role": "system", "content": system_prompt})
+        keys = self._key_candidates()
+        last_error: ProviderError | None = None
+
+        for index, key in enumerate(keys):
+            remaining = _billing_circuit_open(self.config.api_format, self.config.base_url, key)
+            if remaining is not None:
+                last_error = self._billing_circuit_error(key, remaining)
+                continue
+            self._active_key = key
+            try:
+                return self._request_negotiated(
+                    request_messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    structured=structured,
+                    reasoning_effort=reasoning_effort,
+                    thinking=thinking,
+                    timeout=timeout,
+                )
+            except ProviderBillingError as exc:
+                _trip_billing_circuit(self.config.api_format, self.config.base_url, key)
+                last_error = exc
+                continue
+            except NonRetryableProviderError as exc:
+                if exc.status_code == 401 and index < len(keys) - 1:
+                    last_error = exc
+                    continue
+                raise
+
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError("no API key was available for the request")
+
+    def _post_profile(
+        self,
+        profile: _OpenAIProfile,
+        request_messages: list[dict[str, str]],
+        *,
+        temperature: float | None,
+        max_tokens: int | None,
+        reasoning_effort: str | None,
+        thinking: str | None,
+        timeout: int,
+    ) -> Any:
+        request_body = _openai_request_body(
+            profile,
+            model=self.config.model or "gpt-4o",
+            messages=request_messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort,
+            thinking=thinking,
+        )
+        return _post_with_retries(
+            self._endpoint(profile.surface),
+            headers=self._headers(),
+            json_body=request_body,
+            timeout=timeout,
+            provider=self.config.api_format,
+        )
+
+    def _parse_profile_response(self, resp: Any, surface: str) -> str:
+        if _response_status(resp) >= 400:
+            raise _provider_error_from_response(resp, self.config.api_format)
+        payload = _provider_response_json(resp, self.config.api_format)
+        try:
+            text, metadata = _openai_response_text(payload, surface)
+        except (TypeError, ValueError) as exc:
+            raise NonRetryableProviderError(
+                f"{self.config.api_format} returned an invalid response envelope: {exc}",
+                provider=self.config.api_format,
+                status_code=_response_status(resp),
+                response=resp,
+            ) from exc
+        metadata.update(
+            {
+                "surface": surface,
+                "http_status": getattr(resp, "status_code", 200),
+            }
+        )
+        self._last_response_meta = metadata
+        return text
+
+    def _request_negotiated(
+        self,
+        request_messages: list[dict[str, str]],
+        *,
+        temperature: float | None,
+        max_tokens: int | None,
+        structured: bool,
+        reasoning_effort: str | None,
+        thinking: str | None,
+        timeout: int,
+    ) -> str:
         last_error: ProviderError | None = None
         surfaces = self._surface_order()
 
@@ -558,21 +730,14 @@ class OpenAICompatibleAdapter(BaseAdapter):
                 if signature in seen:
                     break
                 seen.add(signature)
-                request_body = _openai_request_body(
+                resp = self._post_profile(
                     profile,
-                    model=self.config.model or "gpt-4o",
-                    messages=request_messages,
+                    request_messages,
                     temperature=temperature,
                     max_tokens=max_tokens,
                     reasoning_effort=reasoning_effort,
                     thinking=thinking,
-                )
-                resp = _post_with_retries(
-                    self._endpoint(surface),
-                    headers=self._headers(),
-                    json_body=request_body,
                     timeout=timeout,
-                    provider=self.config.api_format,
                 )
                 if _response_status(resp) >= 400:
                     last_error = _provider_error_from_response(resp, self.config.api_format)
@@ -585,23 +750,19 @@ class OpenAICompatibleAdapter(BaseAdapter):
                     profile = degraded
                     continue
 
-                payload = _provider_response_json(resp, self.config.api_format)
-                try:
-                    text, metadata = _openai_response_text(payload, surface)
-                except (TypeError, ValueError) as exc:
-                    raise NonRetryableProviderError(
-                        f"{self.config.api_format} returned an invalid response envelope: {exc}",
-                        provider=self.config.api_format,
-                        status_code=_response_status(resp),
-                        response=resp,
-                    ) from exc
-                metadata.update(
-                    {
-                        "surface": surface,
-                        "http_status": getattr(resp, "status_code", 200),
-                    }
-                )
-                self._last_response_meta = metadata
+                text = self._parse_profile_response(resp, surface)
+                if self._last_response_meta.get("finish_reason") in _TRUNCATION_FINISH_REASONS:
+                    text = self._resolve_truncation(
+                        profile,
+                        request_messages,
+                        text,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        structured=structured,
+                        reasoning_effort=reasoning_effort,
+                        thinking=thinking,
+                        timeout=timeout,
+                    )
                 self._surface_cache = surface
                 self._profile_cache[cache_key] = profile
                 return text
@@ -612,6 +773,68 @@ class OpenAICompatibleAdapter(BaseAdapter):
         if last_error is not None:
             raise last_error
         raise RuntimeError("no compatible OpenAI API request profile was available")
+
+    def _resolve_truncation(
+        self,
+        profile: _OpenAIProfile,
+        request_messages: list[dict[str, str]],
+        text: str,
+        *,
+        temperature: float | None,
+        max_tokens: int | None,
+        structured: bool,
+        reasoning_effort: str | None,
+        thinking: str | None,
+        timeout: int,
+    ) -> str:
+        """Recover from a provider output-limit cut-off.
+
+        With no explicit budget the provider's own default applies (DeepSeek
+        caps at 4096 output tokens), so the first recovery step asks again with
+        an explicit larger one. Free-form text that is still truncated gets one
+        continuation pass stitched onto the partial answer; structured output
+        cannot be stitched, so it is returned as-is for the caller's repair
+        pass, flagged via ``truncated`` in the response metadata.
+        """
+        budget = max_tokens
+        if budget is None:
+            budget = _TRUNCATION_BUMP_TOKENS
+            text = self._parse_profile_response(
+                self._post_profile(
+                    profile,
+                    request_messages,
+                    temperature=temperature,
+                    max_tokens=budget,
+                    reasoning_effort=reasoning_effort,
+                    thinking=thinking,
+                    timeout=timeout,
+                ),
+                profile.surface,
+            )
+            if self._last_response_meta.get("finish_reason") not in _TRUNCATION_FINISH_REASONS:
+                return text
+        if structured:
+            self._last_response_meta["truncated"] = True
+            return text
+        continuation_messages = [
+            *request_messages,
+            {"role": "assistant", "content": text},
+            {"role": "user", "content": _CONTINUATION_PROMPT},
+        ]
+        more = self._parse_profile_response(
+            self._post_profile(
+                profile,
+                continuation_messages,
+                temperature=temperature,
+                max_tokens=budget,
+                reasoning_effort=reasoning_effort,
+                thinking=thinking,
+                timeout=timeout,
+            ),
+            profile.surface,
+        )
+        self._last_response_meta["continued"] = True
+        return text + more
 
 
 def _openai_request_body(
@@ -893,11 +1116,33 @@ def _retry_after_seconds(response: Any) -> float | None:
     return min(_PROVIDER_RETRY_AFTER_CAP_SECONDS, max(0.0, delay))
 
 
+def _is_billing_response(status: int, detail: str) -> bool:
+    if status == 402:
+        return True
+    if status in {401, 403, 429} and detail:
+        lowered = detail.lower()
+        return any(marker in lowered for marker in _BILLING_BODY_MARKERS)
+    return False
+
+
 def _provider_error_from_response(response: Any, provider: str) -> ProviderError:
     status = _response_status(response)
     retry_after = _retry_after_seconds(response)
-    error_type = RetryableProviderError if _is_retryable_status(status) else NonRetryableProviderError
     detail = (getattr(response, "text", "") or "").strip()[:500]
+    if _is_billing_response(status, detail):
+        message = (
+            f"{provider} endpoint refused the request: insufficient balance or quota (HTTP {status})"
+        )
+        if detail:
+            message = f"{message} | gateway response: {detail}"
+        return ProviderBillingError(
+            message,
+            provider=provider,
+            status_code=status,
+            retry_after=retry_after,
+            response=response,
+        )
+    error_type = RetryableProviderError if _is_retryable_status(status) else NonRetryableProviderError
     message = f"{provider} endpoint returned HTTP {status}"
     if detail:
         message = f"{message} | gateway response: {detail}"
@@ -1100,9 +1345,10 @@ class ClaudeAdapter(BaseAdapter):
         return _anthropic_endpoint(self.config.base_url)
 
     def _headers(self) -> dict[str, str]:
+        key = self._active_key or self.config.api_key
         return {
-            "x-api-key": self.config.api_key,
-            "Authorization": f"Bearer {self.config.api_key}",
+            "x-api-key": key,
+            "Authorization": f"Bearer {key}",
             "anthropic-version": "2023-06-01",
             "Content-Type": "application/json",
         }
@@ -1132,6 +1378,7 @@ class ClaudeAdapter(BaseAdapter):
                 "error": _http_error_summary(exc),
                 "format": self.config.api_format,
                 "retryable": exc.retryable,
+                "billing": exc.billing,
             }
         except Exception as exc:
             _recovery_logger.debug('Error handled in health', exc_info=True)
@@ -1179,6 +1426,72 @@ class ClaudeAdapter(BaseAdapter):
         system_prompt: str = "",
         temperature: float | None = 0.2,
         max_tokens: int | None = None,
+    ) -> str:
+        keys = self._key_candidates()
+        last_error: ProviderError | None = None
+        for index, key in enumerate(keys):
+            remaining = _billing_circuit_open(self.config.api_format, self.config.base_url, key)
+            if remaining is not None:
+                last_error = self._billing_circuit_error(key, remaining)
+                continue
+            self._active_key = key
+            try:
+                return self._chat_with_active_key(
+                    messages,
+                    system_prompt=system_prompt,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                )
+            except ProviderBillingError as exc:
+                _trip_billing_circuit(self.config.api_format, self.config.base_url, key)
+                last_error = exc
+                continue
+            except NonRetryableProviderError as exc:
+                if exc.status_code == 401 and index < len(keys) - 1:
+                    last_error = exc
+                    continue
+                raise
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError("no API key was available for the request")
+
+    def _chat_with_active_key(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        system_prompt: str,
+        temperature: float | None,
+        max_tokens: int | None,
+    ) -> str:
+        text = self._send_claude_messages(
+            messages,
+            system_prompt=system_prompt,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+        if self._last_response_meta.get("finish_reason") not in _TRUNCATION_FINISH_REASONS:
+            return text
+        continuation_messages = [
+            *messages,
+            {"role": "assistant", "content": text},
+            {"role": "user", "content": _CONTINUATION_PROMPT},
+        ]
+        more = self._send_claude_messages(
+            continuation_messages,
+            system_prompt=system_prompt,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+        self._last_response_meta["continued"] = True
+        return text + more
+
+    def _send_claude_messages(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        system_prompt: str,
+        temperature: float | None,
+        max_tokens: int | None,
     ) -> str:
         request_body: dict[str, Any] = {
             "model": self.config.model or "claude-opus-4-8",

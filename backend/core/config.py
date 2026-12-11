@@ -34,17 +34,27 @@ class LLMConfig(BaseModel):
 
     api_format: ApiFormat = "openai"
     api_key: str = ""
+    api_keys: list[str] = Field(default_factory=list)
     base_url: str = ""
     model: str = ""
     api_surface: ApiSurface = "auto"
     reasoning_effort: ReasoningEffort = "high"
+
+    def key_pool(self) -> list[str]:
+        """Ordered unique keys: the primary key first, then failover keys."""
+        pool: list[str] = []
+        for candidate in [self.api_key, *self.api_keys]:
+            key = candidate.strip()
+            if key and key not in pool:
+                pool.append(key)
+        return pool
 
     @property
     def configured(self) -> bool:
         """A mock agent needs no creds; everyone else needs key + base_url."""
         if self.api_format == "mock":
             return True
-        return bool(self.api_key.strip()) and bool(self.base_url.strip())
+        return bool(self.key_pool()) and bool(self.base_url.strip())
 
 
 class MemberConfig(LLMConfig):

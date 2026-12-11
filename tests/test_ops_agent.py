@@ -1356,7 +1356,10 @@ def test_decision_output_error_preserves_safe_response_diagnostics(monkeypatch):
     with pytest.raises(DecisionOutputError) as caught:
         adapter.decide({"step": 1})
 
-    assert calls == 2
+    # Both the initial request and the repair pass now retry once with an
+    # explicit output budget because the provider reported finish_reason=length
+    # (its default cap), so the failure takes 4 requests instead of 2.
+    assert calls == 4
     assert len(caught.value.attempts) == 2
     assert caught.value.attempts[-1]["response"]["finish_reason"] == "length"
     assert caught.value.attempts[-1]["preview"] == "still not an action"
