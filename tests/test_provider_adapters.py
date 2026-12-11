@@ -9,8 +9,10 @@ from backend.members.adapters import (
     MemberAction,
     NonRetryableProviderError,
     OpenAICompatibleAdapter,
+    ProviderBillingError,
     RetryableProviderError,
     _extract_json,
+    reset_billing_circuits,
 )
 
 
@@ -34,6 +36,13 @@ def _openai_adapter() -> OpenAICompatibleAdapter:
             model="model",
         )
     )
+
+
+@pytest.fixture(autouse=True)
+def _clean_billing_circuits():
+    reset_billing_circuits()
+    yield
+    reset_billing_circuits()
 
 
 def test_openai_rate_limit_retries_and_honors_retry_after(monkeypatch):
@@ -560,3 +569,211 @@ def test_a_turn_without_a_reasoning_callback_still_streams_text():
     turn = _run(_conversation(), request)
 
     assert turn.text == "plain"
+
+
+def test_openai_truncated_chat_bumps_budget_then_continues(monkeypatch):
+    bodies: list[dict] = []
+
+    def fake_post(url, **kwargs):
+        bodies.append(kwargs["json"])
+        index = len(bodies)
+        if index == 1:
+            return FakeResponse(
+                200,
+                {"choices": [{"message": {"content": "part-one-"}, "finish_reason": "length"}]},
+            )
+        if index == 2:
+            return FakeResponse(
+                200,
+                {"choices": [{"message": {"content": "part-two-"}, "finish_reason": "length"}]},
+            )
+        return FakeResponse(
+            200,
+            {"choices": [{"message": {"content": "part-three"}, "finish_reason": "stop"}]},
+        )
+
+    monkeypatch.setattr("requests.post", fake_post)
+
+    result = _openai_adapter().chat([{"role": "user", "content": "hello"}])
+
+    assert result == "part-two-part-three"
+    # The first answer was cut at the provider default budget, so the retry
+    # asks again with an explicit, larger cap.
+    assert "max_tokens" not in bodies[0]
+    assert bodies[1]["max_tokens"] == 8192
+    # Still truncated: one continuation pass stitches onto the partial answer.
+    continuation = bodies[2]["messages"]
+    assert continuation[-2] == {"role": "assistant", "content": "part-two-"}
+    assert "continue exactly where you stopped" in continuation[-1]["content"].lower()
+
+
+def test_openai_truncated_decide_falls_back_to_repair(monkeypatch):
+    bodies: list[dict] = []
+
+    def fake_post(url, **kwargs):
+        bodies.append(kwargs["json"])
+        if len(bodies) <= 2:
+            return FakeResponse(
+                200,
+                {"choices": [{"message": {"content": '{"action":"don'}, "finish_reason": "length"}]},
+            )
+        return FakeResponse(
+            200,
+            {"choices": [{"message": {"content": '{"action":"done"}'}, "finish_reason": "stop"}]},
+        )
+
+    monkeypatch.setattr("requests.post", fake_post)
+
+    assert _openai_adapter().decide({"step": 1}).kind == "done"
+    # initial + explicit-budget retry + the caller's repair pass
+    assert len(bodies) == 3
+    assert bodies[1]["max_tokens"] == 8192
+
+
+def test_billing_error_trips_circuit_and_fails_fast(monkeypatch):
+    calls = 0
+
+    def fake_post(url, **kwargs):
+        nonlocal calls
+        calls += 1
+        return FakeResponse(402, {"error": {"message": "Insufficient Balance"}})
+
+    monkeypatch.setattr("requests.post", fake_post)
+
+    with pytest.raises(ProviderBillingError) as caught:
+        _openai_adapter().chat([{"role": "user", "content": "hello"}])
+    assert calls == 1
+    assert caught.value.billing is True
+    assert caught.value.retryable is False
+
+    # The circuit is process-wide: a fresh adapter for the same key fails fast
+    # instead of hammering the exhausted account again.
+    with pytest.raises(ProviderBillingError):
+        _openai_adapter().chat([{"role": "user", "content": "hello"}])
+    assert calls == 1
+
+    reset_billing_circuits()
+    with pytest.raises(ProviderBillingError):
+        _openai_adapter().chat([{"role": "user", "content": "hello"}])
+    assert calls == 2
+
+
+def test_billing_marker_on_rate_limit_status_is_classified(monkeypatch):
+    sleeps: list[float] = []
+
+    def fake_post(url, **kwargs):
+        response = FakeResponse(429, {"error": {"message": "Insufficient Balance"}})
+        response.text = "Insufficient Balance"
+        return response
+
+    monkeypatch.setattr("requests.post", fake_post)
+    monkeypatch.setattr("backend.members.adapters.time.sleep", sleeps.append)
+
+    with pytest.raises(ProviderBillingError):
+        _openai_adapter().chat([{"role": "user", "content": "hello"}])
+
+
+def test_key_rotation_failover_on_billing(monkeypatch):
+    authorizations: list[str] = []
+
+    def fake_post(url, **kwargs):
+        authorization = kwargs["headers"]["Authorization"]
+        authorizations.append(authorization)
+        if authorization == "Bearer sk-primary":
+            return FakeResponse(402, {"error": {"message": "Insufficient Balance"}})
+        return FakeResponse(
+            200,
+            {"choices": [{"message": {"content": "rotated"}, "finish_reason": "stop"}]},
+        )
+
+    monkeypatch.setattr("requests.post", fake_post)
+    adapter = OpenAICompatibleAdapter(
+        LLMConfig(
+            api_format="openai",
+            api_surface="chat_completions",
+            api_key="sk-primary",
+            api_keys=["sk-spare"],
+            base_url="https://gateway.invalid/v1",
+            model="model",
+        )
+    )
+
+    assert adapter.chat([{"role": "user", "content": "hello"}]) == "rotated"
+    assert authorizations == ["Bearer sk-primary", "Bearer sk-spare"]
+
+    # The exhausted primary is circuit-broken, so the next adapter starts
+    # directly on the spare key.
+    authorizations.clear()
+    fresh = OpenAICompatibleAdapter(adapter.config)
+    assert fresh.chat([{"role": "user", "content": "hello"}]) == "rotated"
+    assert authorizations == ["Bearer sk-spare"]
+
+
+def test_key_rotation_failover_on_auth_error(monkeypatch):
+    authorizations: list[str] = []
+
+    def fake_post(url, **kwargs):
+        authorizations.append(kwargs["headers"]["Authorization"])
+        if len(authorizations) == 1:
+            return FakeResponse(401, {"error": {"message": "invalid API key"}})
+        return FakeResponse(
+            200,
+            {"choices": [{"message": {"content": "rotated"}, "finish_reason": "stop"}]},
+        )
+
+    monkeypatch.setattr("requests.post", fake_post)
+    adapter = OpenAICompatibleAdapter(
+        LLMConfig(
+            api_format="openai",
+            api_surface="chat_completions",
+            api_key="sk-primary",
+            api_keys=["sk-spare"],
+            base_url="https://gateway.invalid/v1",
+            model="model",
+        )
+    )
+
+    assert adapter.chat([{"role": "user", "content": "hello"}]) == "rotated"
+    assert authorizations == ["Bearer sk-primary", "Bearer sk-spare"]
+
+
+def test_anthropic_truncated_chat_continues(monkeypatch):
+    bodies: list[dict] = []
+
+    def fake_post(url, **kwargs):
+        bodies.append(kwargs["json"])
+        if len(bodies) == 1:
+            return FakeResponse(
+                200,
+                {"content": [{"type": "text", "text": "part-one-"}], "stop_reason": "max_tokens"},
+            )
+        return FakeResponse(
+            200,
+            {"content": [{"type": "text", "text": "part-two"}], "stop_reason": "end_turn"},
+        )
+
+    monkeypatch.setattr("requests.post", fake_post)
+    adapter = ClaudeAdapter(
+        LLMConfig(
+            api_format="anthropic",
+            api_key="key",
+            base_url="https://anthropic.invalid/v1/messages",
+            model="claude-model",
+        )
+    )
+
+    assert adapter.chat([{"role": "user", "content": "hello"}]) == "part-one-part-two"
+    continuation = bodies[1]["messages"]
+    assert continuation[-2] == {"role": "assistant", "content": "part-one-"}
+
+
+def test_llm_config_key_pool_dedupes_and_covers_configured():
+    cfg = LLMConfig(api_key=" sk-main ", api_keys=["sk-main", "sk-spare", ""])
+    assert cfg.key_pool() == ["sk-main", "sk-spare"]
+    assert cfg.configured is False  # no base_url yet
+    cfg.base_url = "https://gateway.invalid/v1"
+    assert cfg.configured is True
+
+    pool_only = LLMConfig(api_keys=["sk-spare"], base_url="https://gateway.invalid/v1")
+    assert pool_only.key_pool() == ["sk-spare"]
+    assert pool_only.configured is True

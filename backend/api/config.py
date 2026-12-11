@@ -24,6 +24,7 @@ class LLMUpdate(BaseModel):
     api_surface: ApiSurface | None = None
     reasoning_effort: SelectedReasoningEffort | None = None
     api_key: str | None = None
+    api_keys: list[str] | None = None
     base_url: str | None = None
     model: str | None = None
 
@@ -71,16 +72,20 @@ def _config_view(state: AppState) -> dict:
     return {
         "member_config_conflict": cfg.member_config_conflict,
         "member": {
-            **shared.model_dump(exclude={"api_key"}),
+            **shared.model_dump(exclude={"api_key", "api_keys"}),
             "api_key_set": bool(shared.api_key),
             "api_key_preview": _redact(shared.api_key),
+            "api_keys_count": len(shared.api_keys),
+            "api_keys_preview": [_redact(key) for key in shared.api_keys],
             "configured": shared.configured,
         },
         "member_backup": (
             {
-                **backup.model_dump(exclude={"api_key"}),
+                **backup.model_dump(exclude={"api_key", "api_keys"}),
                 "api_key_set": bool(backup.api_key),
                 "api_key_preview": _redact(backup.api_key),
+                "api_keys_count": len(backup.api_keys),
+                "api_keys_preview": [_redact(key) for key in backup.api_keys],
                 "configured": backup.configured,
             }
             if backup is not None
@@ -95,6 +100,7 @@ def _config_view(state: AppState) -> dict:
             "reasoning_effort": cfg.diamond.reasoning_effort,
             "api_key_set": bool(cfg.diamond.api_key),
             "api_key_preview": _redact(cfg.diamond.api_key),
+            "api_keys_count": len(cfg.diamond.api_keys),
             "base_url": cfg.diamond.base_url,
             "model": cfg.diamond.model,
             "configured": cfg.diamond.configured,
@@ -107,6 +113,7 @@ def _config_view(state: AppState) -> dict:
                 "reasoning_effort": m.reasoning_effort,
                 "api_key_set": bool(m.api_key),
                 "api_key_preview": _redact(m.api_key),
+                "api_keys_count": len(m.api_keys),
                 "base_url": m.base_url,
                 "model": m.model,
                 "configured": m.configured,
@@ -171,6 +178,8 @@ def _apply(llm, upd: LLMUpdate) -> None:
         llm.reasoning_effort = upd.reasoning_effort
     if upd.api_key is not None:
         llm.api_key = upd.api_key
+    if upd.api_keys is not None:
+        llm.api_keys = upd.api_keys
     if upd.base_url is not None:
         llm.base_url = upd.base_url
     if upd.model is not None:
